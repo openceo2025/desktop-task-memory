@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+.venv/
+*.log
+
+# The user's recordings, memory, models and company data never enter the repository.
+data/
+data-*/
+company-recordings/
+exports/
+tools/runtime/
+
+# Verification copies, screenshots, reports and model servers.
+# Only the top-level diagnostic scripts are code (README refers to some of them).
+artifacts/*
+!artifacts/*.py
+
+# Databases, models, audio, video, archives
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+*.db
+*.gguf
+*.safetensors
+*.onnx
+*.bin
+*.wav
+*.mp3
+*.mp4
+*.webm
+*.zip
+
+# Generated local client configuration and credentials.
+.codex/
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+build/
+dist/
+memory.assets/
+passive.assets/
+recording-session.json

@@ -1,0 +1,41 @@
+# Desktop Task Memory
+
+[日本語](README.ja.md)
+
+**A Windows agent that turns everyday desktop activity into reusable task memory.**
+
+Desktop Task Memory learns which action changed which screen and what result it produced. Enable recording and work as usual. The recorder saves the screens before and after an action, the target area, keyboard and mouse input, and optional spoken explanations. You can record a stretch of normal work without naming each task or defining its boundaries in advance.
+
+Later, ask for something you have done before, such as “open the usual sales report.” The agent retrieves relevant procedures, checks the target against the current screen, and looks for evidence of the expected result. It can ask for approval before each action, and it can pause when the target or result is uncertain.
+
+This is an experimental Windows desktop project. The current interface is in Japanese. The development goal is to turn human and AI-assisted demonstrations into tasks that a small local model can complete on its own on a GPU with around 12 GB of VRAM. We measure local completion separately from demonstrated success.
+
+## Try it
+
+Requires Windows 10 version 2004 or later or Windows 11, and Python 3.11 or later with Tk. Run these commands from the repository directory in PowerShell.
+
+```powershell
+python -m venv .venv
+$py = '.\.venv\Scripts\python.exe'
+& $py -m pip install -e ".[dev]"
+& $py run.py --replay-check
+& $py run.py --demo --no-model-start --data .\data-demo
+```
+
+The replay check exercises three simulated actions. The demo starts with a separate memory directory and a synthetic screen. It can be tried without downloading model weights.
+
+To record real work, start the application with `& $py run.py` or `Start-Desktop-Task-Memory.cmd`. Choose **記録を開始** (Start recording), then **記録を終了して整理** (Finish recording and organize). On a fresh installation, both recording and the microphone wait for you to enable them. During an agent run, press **F12** or use the displayed stop panel to stop execution.
+
+## Local models and MCP
+
+- Run `python tools/setup_embedding.py` to install the pinned CPU runtime and EmbeddingGemma 2 assets. The installer checks SHA-256 hashes. The 768-dimensional index supports semantic search over recorded evidence and derived task descriptions.
+- For action selection, speech transcription, and model-assisted organization, configure a compatible local multimodal llama.cpp server with `R10A_MODEL_URL`, or set `R10A_LLAMA_EXE`, `R10A_MODEL`, and `R10A_MMPROJ` to local paths for an executable, a supported GGUF model such as Gemma 4 E4B, and its matching multimodal projector. Run `python run.py --doctor` to inspect the setup. The included model clients accept loopback endpoints.
+- The included MCP server exposes search, procedure and node lookup, evidence retrieval, timelines, and a separate feedback store. Its protocol identifiers still use the `r10_` prefix. See [architecture and MCP setup](docs/architecture.md).
+
+## Data and verification
+
+The app stores operational memory in `data/` or the directory passed to `--data`. Screens, keystrokes, clipboard values, and microphone audio can contain private information. Stop recording before typing credentials or displaying material you do not want recorded. The clipboard filter withholds common credential-like values. MCP clients can receive recorded evidence, so point clients only at a memory directory they are authorized to read.
+
+Run `python -m pytest -q` for the regression suite. The suite and replay check establish behavior in controlled cases. Reproducing new tasks reliably on a live desktop is still being evaluated.
+
+A project-wide source license has not yet been selected. Models and runtimes have their own terms.
