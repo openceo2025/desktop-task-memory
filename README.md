@@ -38,4 +38,8 @@ The app stores operational memory in `data/` or the directory passed to `--data`
 
 Run `python -m pytest -q` for the regression suite. The suite and replay check establish behavior in controlled cases. Reproducing new tasks reliably on a live desktop is still being evaluated.
 
-A project-wide source license has not yet been selected. Models and runtimes have their own terms.
+## License
+
+Desktop Task Memory is licensed under `AGPL-3.0-only`; see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md). Other terms are possible by written agreement ([COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)). Contributions need the [CLA](CLA.md). The name is covered by [TRADEMARKS.md](TRADEMARKS.md). Models and runtimes have their own terms.
+
+Desktop Task Memory is developed under the name R10 Astra and is one of four repositories that work together: [OpenCEO](https://github.com/openceo2025/openceo) (a company of AI employees on your PC), [Mind Atlas](https://github.com/openceo2025/mind-atlas) (shared tree-shaped notes and the bridge that runs coding agents), [QOLONY](https://github.com/openceo2025/qolony) (teams, tasks and progress) and Desktop Task Memory. OpenCEO's employees can read the knowledge it has learned through its MCP server; having it operate the screen for them is not connected yet.

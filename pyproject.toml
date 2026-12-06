@@ -3,6 +3,7 @@ name = "desktop-task-memory"
 version = "1.0.0"
 description = "A Windows agent that learns reusable tasks from everyday desktop activity"
 readme = "README.md"
+license = { text = "AGPL-3.0-only" }
 requires-python = ">=3.11"
 dependencies = ["Pillow>=10", "numpy>=1.26", "opencv-python-headless>=4.9", "mss>=9", "sounddevice>=0.4", "winsdk>=1.0.0b10; sys_platform=='win32'", "pywin32>=308; sys_platform=='win32'"]
 

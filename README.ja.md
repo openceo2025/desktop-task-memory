@@ -32,4 +32,8 @@ $py = '.\.venv\Scripts\python.exe'
 - AIはMCPで手順、関連ノード、操作前後の根拠、記録の時系列を参照できます。外部からの報告は専用DBに保存します。[構成・モデル・MCPの設定](docs/architecture.md)
 - `data/` または `--data` で指定した場所に記録を保存します。画面やキー入力、音声に機密情報が入ることがあります。パスワード入力前などには記録を止めてください。MCP接続先にも、参照を許可する記憶だけを指定してください。
 
-リポジトリ全体に適用するソースライセンスは未選定です。モデルとランタイムは、それぞれの配布条件に従います。
+## ライセンス
+
+Desktop Task Memory は `AGPL-3.0-only` です。[LICENSE](LICENSE) と [NOTICE.md](NOTICE.md) を見てください。書面での合意があれば、別の条件も可能です（[COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)）。コントリビューションには [CLA](CLA.md) が要ります。名前は [TRADEMARKS.md](TRADEMARKS.md) の対象です。モデルとランタイムは、それぞれの配布条件に従います。
+
+Desktop Task Memory は R10 Astra の名前で開発していて、いっしょに働く4つのリポジトリの1つです。[OpenCEO](https://github.com/openceo2025/openceo)（自分の PC で動く AI 社員の会社）、[Mind Atlas](https://github.com/openceo2025/mind-atlas)（共有する木の形のノートと、コーディングエージェントを動かすブリッジ）、[QOLONY](https://github.com/openceo2025/qolony)（チーム・タスク・進捗）、そして Desktop Task Memory です。OpenCEO の社員は、ここで覚えた知識を MCP サーバー経由で読めます。社員の代わりに画面を操作させることは、まだつながっていません。
