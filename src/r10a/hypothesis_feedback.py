@@ -295,7 +295,7 @@ def blocked_realization(document, skill_id, tid, contract, image, window, values
     return False
 
 
-def review_execution_results(memory, knowledge, cancel=lambda:None, limit=16):
+def review_execution_results(memory, knowledge, cancel=lambda:None, limit=16, *, publish=True):
     """Idle-only, bounded, restartable consumer of the durable local outbox."""
     report={'state':'idle','processed':0,'changed':False}
     # The SQLite write lock excludes even another process claiming the input
@@ -323,7 +323,7 @@ def review_execution_results(memory, knowledge, cancel=lambda:None, limit=16):
                 knowledge.save_execution_review(review,cancel)
                 cursor=sequence;report['processed']+=1
             reviews=knowledge.execution_reviews()
-            if reviews:
+            if reviews and publish:
                 projected=project_reviews(document,reviews)
                 cancel();publication=knowledge.publish(projected,cancel,expected_revision=document['revision_id'])
                 report.update(changed=publication['changed'],revision_id=publication['revision_id'])

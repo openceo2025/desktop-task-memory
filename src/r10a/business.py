@@ -21,12 +21,12 @@ from PIL import Image
 from .conditions import check
 from .model import Candidate
 from .observation import lexical_vector
-from .passive import RoutePlan, balanced_entry, normalized
+from .passive import RecordedPaths, RoutePlan, balanced_entry, normalized
 from .route_learning import physical_contract
 from .schema import utcnow
 
 
-VERSION = 'business-v3'
+VERSION = 'business-v4'
 
 
 def digest(value):
@@ -109,6 +109,40 @@ class BusinessMemory:
             self.db.close()
             if self.semantic:self.semantic.close()
 
+    @staticmethod
+    def _typed_text(node,obs):
+        if node.primitive.value=='type_text':return True
+        if node.primitive.value!='key_chord':return False
+        keys=[str(k).lower() for k in obs.raw_event.get('args',{}).get('keys',[])]
+        keys=[k for k in keys if k not in ('shift','lshift','rshift')]
+        return len(keys)==1 and (len(keys[0])==1 or keys[0] in ('space','backspace'))
+
+    def _keyboard_run(self,records,i):
+        """Yield the following inputs while the same uninterrupted keyboard run lasts."""
+        for j in range(i+1,len(records)):
+            (left,first),(right,second)=records[j-1],records[j]
+            # One recording clock and a short monotonic gap, as for an inferred edge.
+            ended=first.raw_event.get('action_ended_at',first.raw_event.get('action_started_at'))
+            started=second.raw_event.get('action_started_at')
+            if (right.primitive.value not in ('key_chord','type_text')
+                    or first.raw_event.get('clock_id') is None
+                    or first.raw_event.get('clock_id')!=second.raw_event.get('clock_id')
+                    or not isinstance(ended,(int,float)) or not isinstance(started,(int,float))
+                    or not 0<=started-ended<12
+                    or self.passive.window(left,first)!=self.passive.window(right,second)
+                    or not self.passive.continuous(first,second)):return
+            yield j
+
+    def _typing_continues(self,records,i):
+        """A partly typed value is an input state, not an observed result.
+
+        The run's last character, a Tab/Enter boundary, a click or a pause
+        still ends it. Only the immediately next continuous input of more
+        text into the same window keeps this frame from becoming a goal.
+        """
+        following=next(self._keyboard_run(records,i),None)
+        return following is not None and self._typed_text(*records[following])
+
     def _extra_goals(self,records,existing,cancel):
         """Index directly observed new text, without claiming a task completed.
 
@@ -121,6 +155,7 @@ class BusinessMemory:
             cancel()
             if i in known or node.primitive.value not in ('click_left','double_click','key_chord','type_text'):continue
             if not self.passive.original_input(node,obs):continue
+            if self._typed_text(node,obs) and self._typing_continues(records,i):continue
             window=self.passive.window(node,obs);after=self.passive.after(records,i)
             if not window or not after:continue
             before=self.passive.facts(obs.screenshot_path,cancel);post=self.passive.facts(after[1],cancel)
@@ -147,7 +182,12 @@ class BusinessMemory:
             target=self.passive.target(node,obs,cancel) if node.primitive.value in ('click_left','double_click') else None
             goals.append({'id':'effect-'+obs.id,'node_id':node.id,'index':i,'target':target,'completion':complete,
                           'label':'観測した表示変化: '+complete['text_evidence'],'kind':'observed_effect'})
-        return goals
+        # A value typed and then committed by Tab/Enter in the same keyboard
+        # run is a field state of the later visible result, not its own job.
+        # Results of Enter/Tab themselves, and runs without a later result, stay.
+        ends=known|{g['index'] for g in goals}
+        return [g for g in goals if not (self._typed_text(*records[g['index']])
+                and any(j in ends for j in self._keyboard_run(records,g['index'])))]
 
     def refresh(self,cancel=lambda:None,index_semantics=False,source_only=False):
         """Load committed derived knowledge; raw extraction is explicit intake.
@@ -185,9 +225,10 @@ class BusinessMemory:
                 'revision':revision,'knowledge_revision':self.knowledge_revision,'diagnostics':diagnostics,
                 'semantic_indexed':indexed,'authored_boundaries':0,'authored_goals':0,'pc_input_performed':False}
 
-    def _refresh_source(self,cancel=lambda:None,index_semantics=False):
-        """Atomic replacement of derived active contracts; retain run history."""
-        records=self.passive.observations();goals,diagnostics=self.passive.goals(records,cancel)
+    def source_candidates(self,records,cancel,*,offset=0):
+        """Derive observed tasks before linking values across the full catalogue."""
+        recorded_paths = RecordedPaths(self.passive, records, cancel)
+        goals,diagnostics=self.passive.goals(records,cancel,recorded_paths)
         goals+=self._extra_goals(records,goals,cancel)
         purposes=self.retrospective.observation_purposes() if self.retrospective else {}
         from .workflow import address_host
@@ -217,8 +258,8 @@ class BusinessMemory:
                         'source_observation_ids':marker.get('source_observation_ids',[obs.id])}
             refs=list(dict.fromkeys([obs.id,*goal['completion'].get('source_observation_ids',[])]))
             explanations=list(dict.fromkeys(t for oid in refs for t in purposes.get(oid,[])))
-            paths=[(p,e) for p,e in self.passive.paths(records,goal['index'])
-                   if balanced_entry(records,p) and all(self.passive.original_input(*records[i]) for i in p)]
+            paths=((p,e) for p,e in recorded_paths.paths(goal['index'])
+                   if balanced_entry(records,p) and all(self.passive.original_input(*records[i]) for i in p))
             entries=[]
             for p,e in paths:
                 en,eo=records[p[0]]
@@ -232,6 +273,16 @@ class BusinessMemory:
                               for oid in source_ids if oid in by_obs]
             effects=[c.get('text_evidence') or c.get('result_heading',{}).get('text') or c.get('text') or
                      ('対象タブが左端' if c.get('first_tab') else '') for c in components(goal['completion']) if not c.get('browser_host')]
+            if offset:
+                goal['index'] += offset
+                if 'page' in goal:
+                    goal['page']['index'] += offset
+                if 'gesture' in goal:
+                    for key in ('start','end','departure'):
+                        if goal['gesture'].get(key) is not None:
+                            goal['gesture'][key] += offset
+                for entry in entries:
+                    entry['indices'] = [i+offset for i in entry['indices']]
             task={'id':'job-'+digest({'goal':physical_contract(goal),'sources':source_contracts})[:24],
                   'goal':goal,'label':goal['label'],'entities':{'host':host or ''},
                   'purposes':[{'text':t,'status':'supported_explanation','observation_ids':refs} for t in explanations],
@@ -244,6 +295,12 @@ class BusinessMemory:
                   'uncertainties':['目的は観測した結果と説明からの仮説。実演の終了とは同一視しない。'],
                   'evidence_count':len(refs),'created_at':obs.created_at}
             task['family']=effect_key(task);tasks[task['id']]=task
+        return tasks,diagnostics
+
+    def _refresh_source(self,cancel=lambda:None,index_semantics=False):
+        """Atomic replacement of derived active contracts; retain run history."""
+        records=self.passive.observations()
+        tasks,diagnostics = self.source_candidates(records,cancel)
         from .business_values import discover_variables
         discover_variables(tasks,records,self.passive,cancel)
         relations=[]

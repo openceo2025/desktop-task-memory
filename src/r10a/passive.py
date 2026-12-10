@@ -62,7 +62,20 @@ def phrases(matches):
     def contains(a,b):
         x,y,r,s=a['bbox'];i,j,k,l=b['bbox']
         return x<=i and y<=j and r>=k and s>=l and len(a['text'])>len(b['text']) and normalized(b['text']) in normalized(a['text'])
-    values=[m for m in values if not any(contains(n,m) for n in values)]
+    # A run that contains a word starts at or above the word's top and ends at
+    # or below it. Compare each word only with the runs of its own band of the
+    # screen: the same result as comparing all pairs, at a tenth of the time
+    # for a full screen of text.
+    band=32
+    try:regular=all(0<=m['bbox'][3]-m['bbox'][1]<=4096 for m in values)
+    except TypeError:regular=False
+    if regular:
+        rows=defaultdict(list)
+        for m in values:
+            for row in range(int(m['bbox'][1]//band),int(m['bbox'][3]//band)+1):rows[row].append(m)
+        values=[m for m in values if not any(contains(n,m) for n in rows[int(m['bbox'][1]//band)])]
+    else:
+        values=[m for m in values if not any(contains(n,m) for n in values)]
     lines=[]
     for m in sorted(values,key=lambda m:(m['bbox'][1],m['bbox'][0])):
         x,y,r,s=m['bbox'];height=s-y
@@ -97,6 +110,48 @@ class RoutePlan:
     def to_dict(self):return asdict(self)
 
 
+class RecordedPaths:
+    """Adjacent witnessed edges for one ordered set of observations in one pass."""
+    MAX_NODES = 256
+
+    def __init__(self, memory, records, cancel):
+        self.memory = memory
+        self.records = records
+        self.cancel = cancel
+        self.direct = None
+        self.predecessors = {}
+
+    def _edge_before(self, index):
+        self.cancel()
+        if index not in self.predecessors:
+            if self.direct is None:
+                self.direct = {(e.source, e.target): e for e in self.memory.store.list_edges()
+                               if not e.condition and e.kind.value in ('normal', 'branch')}
+            source = self.records[index - 1][0].id
+            target = self.records[index][0].id
+            edge = self.direct.get((source, target))
+            if edge is None:
+                edge = self.memory._infer_adjacent_edge(self.records, index)
+            self.predecessors[index] = edge
+        return self.predecessors[index]
+
+    def connects(self, start, end):
+        """Whether one bounded route contains both endpoints."""
+        return (0 <= start <= end < len(self.records) and end - start < self.MAX_NODES
+                and all(self._edge_before(i) is not None for i in range(end, start, -1)))
+
+    def paths(self, end):
+        """Return shortest suffix first, stopping at the first gap or length limit."""
+        edges = []
+        yield [end], []
+        for i in range(end, max(0, end - self.MAX_NODES + 1), -1):
+            edge = self._edge_before(i)
+            if edge is None:
+                break
+            edges.append(edge)
+            yield list(range(i - 1, end + 1)), list(reversed(edges))
+
+
 class PassiveMemory:
     def __init__(self,store,path,ocr,grounder):
         self.store,self.ocr,self.grounder=store,ocr,grounder
@@ -116,12 +171,14 @@ class PassiveMemory:
         with self.lock:
             if not self.closed:self.closed=True;self.db.close()
 
-    def facts(self,path,cancel=lambda:None):
+    def facts(self,path,cancel=lambda:None,*,source_hash=None,cache_namespace=None):
         cancel()
-        source_hash=hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        if source_hash is None:
+            source_hash=hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        cache_key = f'{cache_namespace}:{source_hash}' if cache_namespace else source_hash
         with self.lock:
             cancel()
-            row=self.db.execute('SELECT data FROM visual_facts WHERE source_hash=?',(source_hash,)).fetchone()
+            row=self.db.execute('SELECT data FROM visual_facts WHERE source_hash=?',(cache_key,)).fetchone()
         if row:return json.loads(row[0])
         with Image.open(path) as image:
             picture=image.convert('RGB');words=self.ocr.read(picture)
@@ -130,7 +187,7 @@ class PassiveMemory:
                 'phrases':phrases([{'text':w.text,'bbox':w.bbox} for w in words])}
         with self.lock,self.db:
             cancel()
-            self.db.execute('INSERT OR IGNORE INTO visual_facts VALUES(?,?,?)',(source_hash,str(path),json.dumps(result,ensure_ascii=False)))
+            self.db.execute('INSERT OR IGNORE INTO visual_facts VALUES(?,?,?)',(cache_key,str(path),json.dumps(result,ensure_ascii=False)))
         return result
 
     def observations(self):
@@ -191,7 +248,7 @@ class PassiveMemory:
         result.update(label_template=self.crop(obs.screenshot_path,label_rect,cancel),label_text=label)
         return result
 
-    def after(self,records,index):
+    def after(self,records,index,*,transition=False):
         node,obs=records[index];raw=obs.raw_event
         end=raw.get('action_ended_at');end=raw.get('action_started_at') if end is None else end
         if end is None:return None
@@ -225,6 +282,10 @@ class PassiveMemory:
             if bound is not None:next_start=min(next_start,bound)
         candidates=[(o['captured_at'],o['screenshot_path'],'direct_outcome',obs.id)
                     for o in raw.get('outcomes',[]) if o.get('captured_at') is not None and end+.1<=o['captured_at']<next_start]
+        if candidates and not transition:
+            # The attached frame is evidence for this action. A later window
+            # can already be the input screen for a different job.
+            return max(candidates)
         if following:
             next_node,next_obs=following;nr=next_obs.raw_event;at=nr.get('before_captured_at')
             # A later BEFORE image is a post-state hypothesis of the preceding
@@ -233,8 +294,8 @@ class PassiveMemory:
             if (at is not None and end+.1<=at<=next_start and at-end<=12
                 and self.window(node,obs)==self.window(next_node,next_obs)
                 and raw.get('clock_id')==nr.get('clock_id') and self.continuous(obs,next_obs)):
-                candidates.append((at,next_obs.screenshot_path,'next_before_frame',next_obs.id))
-        return max(candidates,default=None)
+                return (at,next_obs.screenshot_path,'next_before_frame',next_obs.id)
+        return None
 
     def continuous(self,first,second):
         # Monotonic values without a clock ID are legacy evidence; UTC and
@@ -307,7 +368,7 @@ class PassiveMemory:
                     'navigation_height':nav_height,'navigation_label':fact['text']}
         return condition
 
-    def goals(self,records,cancel):
+    def goals(self,records,cancel,recorded_paths=None):
         result=[];diagnostics=[]
         for i,(node,obs) in enumerate(records):
             cancel()
@@ -323,34 +384,32 @@ class PassiveMemory:
                 diagnostics.append({'observation_id':obs.id,'label':label,'reason':'no_distinct_recorded_goal_marker'});continue
             result.append({'id':obs.id,'node_id':node.id,'index':i,'target':target,'completion':completion,'label':label})
         from .workflow import workflow_goals
-        result.extend(workflow_goals(self,records,list(result),cancel))
+        result.extend(workflow_goals(self,records,list(result),cancel,recorded_paths))
         return result,diagnostics
 
-    def paths(self,records,end_index):
-        """Prefixes end at a goal hypothesis, not at a recording boundary."""
-        incoming=defaultdict(list)
-        edges={(e.source,e.target):e for e in self.store.list_edges() if not e.condition and e.kind.value in ('normal','branch')}
-        for i in range(1,end_index+1):
-            a,oa=records[i-1];b,ob=records[i]
-            edge=edges.get((a.id,b.id))
-            if edge:incoming[i].append((i-1,edge));continue
-            # A following BEFORE cannot itself prove a missing edge. Require
-            # independently captured direct outcome pixels matching that BEFORE.
-            after=self.after(records,i-1)
-            if (after and after[2]=='direct_outcome' and self.continuous(oa,ob)
-                and self.window(a,oa)==self.window(b,ob) and oa.raw_event.get('clock_id')==ob.raw_event.get('clock_id')
-                and Path(after[1]).read_bytes()==Path(ob.screenshot_path).read_bytes()):
-                ta=oa.raw_event.get('action_ended_at');tb=ob.raw_event.get('action_started_at')
-                if ta is not None and tb is not None and 0<=tb-ta<12:
-                    edge=Edge(a.id,b.id,id='inferred-'+oa.id+'-'+ob.id,
-                              stats={'inferred':True,'source_observation_ids':[oa.id,ob.id],'evidence':'timestamped_visual_continuity'})
-                    incoming[i].append((i-1,edge))
-        paths=[([end_index],[])]
-        indices=[end_index];chosen=[];cursor=end_index
-        while incoming[cursor] and len(indices)<256:
-            prior,edge=incoming[cursor][0];indices=[prior,*indices];chosen=[edge,*chosen];cursor=prior
-            paths.append((list(indices),list(chosen)))
-        return paths
+    def _infer_adjacent_edge(self, records, index):
+        source, before = records[index - 1]
+        target, following = records[index]
+        ended = before.raw_event.get('action_ended_at')
+        started = following.raw_event.get('action_started_at')
+        if (not isinstance(ended, (int, float)) or not isinstance(started, (int, float))
+                or not 0 <= started - ended < 12):
+            return None
+        if (self.window(source, before) != self.window(target, following)
+                or before.raw_event.get('clock_id') != following.raw_event.get('clock_id')):
+            return None
+        # A later BEFORE frame alone cannot bridge a missing edge.
+        after = self.after(records, index - 1)
+        if not after or after[2] != 'direct_outcome' or not self.continuous(before, following):
+            return None
+        if Path(after[1]).read_bytes() != Path(following.screenshot_path).read_bytes():
+            return None
+        return Edge(source.id, target.id, id='inferred-' + before.id + '-' + following.id,
+                    stats={'inferred': True, 'source_observation_ids': [before.id, following.id],
+                           'evidence': 'timestamped_visual_continuity'})
+
+    def paths(self, records, end_index):
+        return list(RecordedPaths(self, records, lambda: None).paths(end_index))
 
     def visible(self,node,obs,image,target=None,window_rect=None):
         if target and window_rect:
@@ -367,7 +426,7 @@ class PassiveMemory:
         Only immediately adjacent timestamped observations support this rule.
         """
         if next_index!=index+1:return None
-        after=self.after(records,index)
+        after=self.after(records,index,transition=True)
         if not after or after[2]!='next_before_frame':return None
         next_node,next_obs=records[next_index]
         if next_node.primitive.value in ('click_left','double_click'):

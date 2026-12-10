@@ -17,7 +17,7 @@ from datetime import date, datetime, time as dtime, timedelta, timezone
 import json
 
 from .clipboard import WITHHELD_REASONS, screen_secrets
-from .review_packet import (_keys_line, _rows, _short, _units, _what, _when, action_moment, clock_offsets)
+from .review_packet import (_keys_line, _short, _units, _what, _when, action_moment, clock_offsets)
 
 MAX_LIMIT = 200
 HOW_TO_USE = [
@@ -45,6 +45,60 @@ def _clock_arg(value, name):
         raise ValueError(f'{name} must be HH:MM') from None
 
 
+def _time_filter(column):
+    # The first range can use the store's time index. Include neighbouring dates
+    # for legacy timestamps with explicit UTC offsets. SQLite rounds sub-ms
+    # fractions, so the final half-open interval is checked with Python below.
+    return (f"{column} >= ? AND {column} < ? AND "
+            f"julianday({column}) BETWEEN julianday(?) AND julianday(?)")
+
+
+def _bounds(low, high):
+    low, high = low.astimezone(timezone.utc), high.astimezone(timezone.utc)
+    return ((low.date() - timedelta(days=1)).isoformat(), (high.date() + timedelta(days=2)).isoformat(),
+            (low - timedelta(seconds=1)).isoformat(), (high + timedelta(seconds=1)).isoformat())
+
+
+def _window(reader, low, high):
+    from .knowledge_reader import readonly
+    observations, owners, nodes = {}, {}, {}
+    events = defaultdict(list)
+    utterances = []
+    bounds = _bounds(low, high)
+    with readonly(reader.root / 'memory.sqlite3') as db:
+        columns = {r['name'] for r in db.execute('PRAGMA table_info(observations)')}
+        created = 'o.created_at' if 'created_at' in columns else "json_extract(o.data,'$.created_at')"
+        query = f"""SELECT o.id,o.data,n.id AS owner,n.primitive,
+                           json_extract(n.data,'$.metadata.target_text') AS target_text,
+                           json_extract(n.data,'$.metadata.context') AS context
+                    FROM observations o JOIN node_observations m ON m.observation_id=o.id
+                    JOIN nodes n ON n.id=m.node_id
+                    WHERE o.deleted_at IS NULL AND n.merged_into IS NULL AND {_time_filter(created)}
+                    ORDER BY {created},o.id,n.id"""
+        for row in db.execute(query, bounds):
+            oid, owner = row['id'], row['owner']
+            if oid in observations:
+                continue
+            observations[oid] = json.loads(row['data'])
+            owners[oid] = owner
+            nodes[owner] = {'primitive': row['primitive'],
+                            'target_text': row['target_text'], 'context': row['context']}
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'events' in tables:
+            for kind, payload, created_at in db.execute(
+                    "SELECT kind,payload,created_at FROM events WHERE kind IN "
+                    "('clipboard','voice_original','recording_session_result','speech_binding') AND "
+                    + _time_filter('created_at') + ' ORDER BY created_at,id', bounds):
+                moment = _when(created_at)
+                if moment and low <= moment < high:
+                    value = json.loads(payload)
+                    events[kind].append((moment, screen_secrets(value) if kind == 'clipboard' else value))
+        if 'utterances' in tables:
+            utterances = [json.loads(r[0]) for r in db.execute(
+                'SELECT data FROM utterances WHERE ' + _time_filter('created_at') + ' ORDER BY created_at,id', bounds)]
+    return observations, owners, nodes, events, utterances
+
+
 def build_timeline(reader, day=None, start=None, end=None, offset=0, limit=80, zone=None) -> dict:
     """Items of one day (optionally from start to end, HH:MM local), paged."""
     from .knowledge_reader import GUIDANCE, bounded
@@ -62,28 +116,19 @@ def build_timeline(reader, day=None, start=None, end=None, offset=0, limit=80, z
         raise ValueError('end must be after start')
     margin = timedelta(minutes=3)        # an observation is saved a little after its action
 
-    s = reader._snapshot()
-    memory = reader.root / 'memory.sqlite3'
-    events = defaultdict(list)
-    for kind, payload, created in _rows(memory, "SELECT kind,payload,created_at FROM events WHERE kind IN "
-                                                "('clipboard','voice_original','recording_session_result','speech_binding') "
-                                                "ORDER BY created_at"):
-        moment = _when(created)
-        if moment and low - margin <= moment < high + margin:
-            payload = json.loads(payload)
-            events[kind].append((moment, screen_secrets(payload) if kind == 'clipboard' else payload))
+    observations, owner_of, nodes, events, said = _window(reader, low - margin, high + margin)
+    document, revision = reader._knowledge()
     offsets = clock_offsets(events)
 
-    owner_of = {oid: owners[0] for oid, owners in s['owners'].items()}
     procedures_of = defaultdict(list)
-    for p in s['document'].get('procedures', []):
+    for p in document.get('procedures', []):
         members = set(p.get('source_observation_ids', [])) | {o for e in p.get('entries', [])
                                                                 for o in e.get('source_observation_ids', [])}
-        for oid in members:
+        for oid in members.intersection(observations):
             procedures_of[oid].append(p['id'])
 
     entries = []
-    for oid, observation in s['observations'].items():
+    for oid, observation in observations.items():
         saved = _when(observation.get('created_at'))
         if saved is None or not low - margin <= saved < high + margin:
             continue
@@ -91,7 +136,7 @@ def build_timeline(reader, day=None, start=None, end=None, offset=0, limit=80, z
         if not low <= moment < high:
             continue
         raw = observation.get('raw_event') or {}
-        node = s['nodes'].get(owner_of.get(oid, ''), {})
+        node = nodes[owner_of[oid]]
         entries.append((moment, raw.get('primitive') or node.get('primitive', ''), raw.get('args'), oid))
     entries += [(m, 'clipboard', p, None) for m, p in events['clipboard'] if low <= m < high]
     entries.sort(key=lambda e: (e[0], e[1] != 'clipboard'))
@@ -122,30 +167,24 @@ def build_timeline(reader, day=None, start=None, end=None, offset=0, limit=80, z
             counts['operations'] += 1
         else:
             oid = unit['ref']
-            observation = s['observations'].get(oid) or {}
+            observation = observations[oid]
             raw = observation.get('raw_event') or {}
-            node = s['nodes'].get(owner_of.get(oid, ''), {})
-            metadata = node.get('metadata') or {}
+            metadata = nodes[owner_of[oid]]
             primitive = unit['primitive']
             target = metadata.get('target_text') or ''
             what = _what(primitive, target, raw.get('args'))
             previous = items[-1][1] if items else {}
-            after = (raw.get('outcomes') or [{}])[-1].get('screenshot_path')
             if (primitive in ('scroll', 'key_chord') and previous.get('kind') == 'operation'
                     and (previous['primitive'], previous['what']) == (primitive, what)):
                 # Scrolling, a repeated key: one item. The screen after the last
                 # one is what the run ended on (the steps inside it rarely have one).
                 previous['repeat'] = previous.get('repeat', 1) + 1
                 previous['last_observation_id'] = oid
-                previous['last_after_image'] = bool(reader._asset(after))
                 counts['operations'] += 1
                 continue
             item = {'kind': 'operation', 'at': clock(moment), 'primitive': primitive, 'what': what,
                     'target_text': _short(target, 200), 'context': _short(metadata.get('context'), 300),
                     'observation_id': oid, 'node_id': owner_of.get(oid),
-                    'images': {'before': bool(reader._asset(observation.get('screenshot_path'))),
-                               'target': bool(reader._asset(observation.get('crop_path'))),
-                               'after': bool(reader._asset(after))},
                     'procedure_ids': procedures_of.get(oid, [])[:5]}
             counts['operations'] += 1
             items.append((moment, item))
@@ -154,7 +193,6 @@ def build_timeline(reader, day=None, start=None, end=None, offset=0, limit=80, z
     for _, p in events['speech_binding']:
         bound[p.get('segment_id')].append({'observation_id': p.get('observation_id'), 'relation': p.get('relation'),
                                           'gap_seconds': p.get('gap_seconds')})
-    said = [json.loads(d) for (d,) in _rows(memory, 'SELECT data FROM utterances ORDER BY created_at')]
     for u in said:
         moment = _when(u.get('created_at'))
         if moment and low <= moment < high and str(u.get('text') or '').strip():
@@ -173,12 +211,29 @@ def build_timeline(reader, day=None, start=None, end=None, offset=0, limit=80, z
     for number, item in enumerate(items, 1):
         item['n'] = number
 
-    recordings = [{'ended_at': clock(m), 'state': p.get('state'), 'saved_operations': len(p.get('observation_ids') or [])}
-                  for m, p in events['recording_session_result'] if low <= m < high + margin]
+    receipts = {}
+    for event_index, (created, receipt) in enumerate(events['recording_session_result']):
+        ended = _when(receipt.get('ended_at')) or created
+        if low <= ended < high:
+            # Saving and later organization report on the same recording.
+            key = receipt.get('id') or event_index
+            receipts[key] = {'ended_at': clock(ended), 'state': receipt.get('state'),
+                             'saved_operations': len(receipt.get('observation_ids') or [])}
+    recordings = list(receipts.values())
     page = items[offset:offset + limit]
+    for item in page:
+        if item['kind'] == 'operation':
+            obs = observations[item['observation_id']]
+            last = ((obs.get('raw_event') or {}).get('outcomes') or [{}])[-1]
+            item['images'] = {'before': bool(reader._asset(obs.get('screenshot_path'))),
+                              'target': bool(reader._asset(obs.get('crop_path'))),
+                              'after': bool(reader._asset(last.get('screenshot_path')))}
+            if 'last_observation_id' in item:
+                raw = observations[item['last_observation_id']].get('raw_event') or {}
+                item['last_after_image'] = bool(reader._asset((raw.get('outcomes') or [{}])[-1].get('screenshot_path')))
     return {'day': day.isoformat(), 'from': low.astimezone(zone).strftime('%H:%M'),
             'to': (high - timedelta(seconds=1)).astimezone(zone).strftime('%H:%M:%S'),
-            'utc_offset': low.strftime('%z'), 'knowledge_revision': s['revision'],
+            'utc_offset': low.strftime('%z'), 'knowledge_revision': revision,
             'time_basis': ('time of each action, converted from the recording clock' if offsets
                            else 'saved time of each observation (no clock anchor that day); may lag the action by seconds'),
             'counts': dict(counts), 'recordings': recordings, 'total_items': len(items),

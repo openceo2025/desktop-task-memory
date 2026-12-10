@@ -30,7 +30,33 @@ class Retention:
     def usage(self):
         return sum(p.stat().st_size for p in self.root.rglob('*') if p.is_file())
 
+    def _speech_references(self):
+        """Speech is kept with the screens seen while it was spoken: each WAV,
+        its capture-time frames, and the explanation groups citing them. Raw
+        operation history has its own three-day bound; an explanation spoken
+        while teaching has no other copy."""
+        c=self.c
+        keep=set()
+        with c.store._lock:
+            if c.store._conn.execute("SELECT 1 FROM sqlite_master WHERE name='utterances'").fetchone():
+                for raw, in c.store._conn.execute('SELECT data FROM utterances'):keep.update(references(json.loads(raw)))
+        for event in c.store.list_events(limit=10**7,kind='voice_original'):keep.update(references(event['payload']))
+        keep.update(references(getattr(c,'voice_pending',[])))
+        # The list of speech still to transcribe: without it, kept WAVs are never transcribed.
+        pending=getattr(c,'_voice_pending_path',None)
+        if pending is not None:keep.add(str(pending()))
+        retrospective=getattr(c,'retrospective',None)
+        if retrospective is not None:
+            with retrospective.index._lock:
+                for table in ('narrative_groups','narrative_links'):
+                    for raw, in retrospective.index._db.execute(f'SELECT data FROM {table}'):keep.update(references(json.loads(raw)))
+        return keep
+
     def run(self,now=None):
+        with self.c.knowledge.physical_retention():
+            return self._run(now)
+
+    def _run(self,now):
         c=self.c
         if c.recording or c.running or c.rem_active:raise ValueError('記録・実行・REM練習を終了してから容量を整理してください。')
         if c.execution_thread and c.execution_thread.is_alive():raise ValueError('前の実行処理の終了を待ってください。')
@@ -246,6 +272,8 @@ class Retention:
         keep.update(references(execution_reviews))
         with c.rem.lock:
             for value, in c.rem.db.execute('SELECT data FROM verified_paths'):keep.update(references(json.loads(value).get('visual_examples',{})))
+        keep.update(self._speech_references())
+        keep.update([str(Path(path).resolve()) for path in keep])
         cutoff_seconds=(now-timedelta(days=3)).timestamp()
         for folder in (c.store.asset_dir,self.root/'voice',self.root/'passive.assets'):
             if not folder.resolve().is_relative_to(self.root):raise ValueError('保存先がR10のデータ範囲外です。')

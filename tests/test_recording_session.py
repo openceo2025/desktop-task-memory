@@ -35,6 +35,92 @@ def test_finish_drains_accepted_click_and_restores_receipt(controller,monkeypatc
     finally: reopened.close(); reopened.semantic.close(); reopened.store.close()
 
 
+@pytest.mark.parametrize('release_reader',[True,False])
+def test_windows_receipt_lock_preserves_last_complete_file(controller,monkeypatch,release_reader):
+    import json
+    from pathlib import Path
+    c=controller
+    c._new_recording()
+    old=c.recording_path.read_bytes()
+    replace=Path.replace
+    attempts=[]
+    def locked(path,target):
+        if target==c.recording_path:
+            attempts.append(1)
+            assert c.recording_path.read_bytes()==old
+            if len(attempts)==1 or not release_reader:
+                exc=PermissionError('sharing violation')
+                exc.winerror=32
+                raise exc
+        return replace(path,target)
+    monkeypatch.setattr(Path,'replace',locked)
+    c.recording_session['detail']='new receipt'
+    if release_reader:
+        c._save_recording()
+        assert len(attempts)==2 and json.loads(c.recording_path.read_bytes())['detail']=='new receipt'
+    else:
+        with pytest.raises(PermissionError):c._save_recording()
+        assert c.recording_path.read_bytes()==old
+    assert not list(c.data_dir.glob('.recording-*.tmp'))
+
+
+@pytest.mark.skipif(__import__('sys').platform!='win32',reason='Windows file sharing')
+def test_receipt_survives_concurrent_windows_reader(controller,monkeypatch):
+    from pathlib import Path
+    import json
+    c=controller
+    c._new_recording()
+    replace=Path.replace
+    errors=[]
+    with c.recording_path.open('rb') as reader:
+        def release_after_denial(path,target):
+            try:return replace(path,target)
+            except PermissionError as exc:
+                assert target==c.recording_path
+                errors.append(exc.winerror)
+                reader.close()
+                raise
+        monkeypatch.setattr(Path,'replace',release_after_denial)
+        c.recording_session['detail']='saved through sharing conflict'
+        c._save_recording()
+    assert len(errors)==1 and errors[0] in (5,32,33)
+    assert json.loads(c.recording_path.read_bytes())['detail']=='saved through sharing conflict'
+
+
+def test_save_button_commits_the_last_click_with_no_full_history_or_model(controller,monkeypatch):
+    import json
+    import time
+    from r10a.ui import App
+    c=controller
+    c._new_recording()
+    c.observer._accept_frame(10,Image.new('RGB',(40,40)),0)
+    for event in [RawEvent('down',10.1,5,5),RawEvent('up',10.2,5,5)]:
+        c.observer.queue.put((0,event))
+    app=object.__new__(App)
+    app._recording_pending=app._updating=False
+    app.recording_button=SimpleNamespace(configure=lambda **kwargs:None)
+    app.snapshot={'recording':True,'observing':True}
+    app._command=lambda name:getattr(c,name)()
+    for name in ('dream','_index_status'):
+        monkeypatch.setattr(c,name,lambda *a,**k:pytest.fail('saving ran historical maintenance'))
+    c._dream_lock.acquire()
+    try:
+        app._toggle_recording()
+    finally:c._dream_lock.release()
+    saved=json.loads(c.recording_path.read_text(encoding='utf8'))
+    assert saved['state']=='saved' and saved['ended_at'] and len(saved['observation_ids'])==1
+    assert c.organization['state']=='saved' and not c.recording and not c.observer.accepting
+    assert c.store.get_observation(saved['observation_ids'][0])
+    assert c.save_recording()==saved
+    events=c.store.list_events(kind='recording_session_result')
+    assert len(events)==1 and events[0]['payload']['observation_ids']==saved['observation_ids']
+    c.last_activity=time.monotonic()-180
+    assert not c.explanation_learning_due()
+    c.start_recording()
+    assert c.organize_recording(saved_session_id=saved['id'])=={'state':'skipped','reason':'new_recording'}
+    assert c.recording and c.recording_session['id']!=saved['id']
+
+
 def test_finish_saves_last_result_pixels_and_capture_time(controller,monkeypatch):
     c=controller
     result=Image.new('RGB',(40,40),'green')
@@ -155,15 +241,37 @@ def test_organization_exposes_real_stages_while_worker_is_busy(controller,monkey
         progress=c.snapshot()['organization']
         assert progress['state']=='running' and progress['stage']=='explanations'
         assert '照合' in progress['detail']
+        import json
+        checkpoint=json.loads(c.recording_path.read_text(encoding='utf8'))['organization_checkpoint']
+        assert checkpoint['stage']=='explanations' and checkpoint['seconds']['waiting']>=0
     finally:
         release.set();worker.join(5)
     assert not worker.is_alive()
-    assert stages==['explanations','source','consolidation','index']
+    assert stages==['explanations','source','consolidation','index','image_audit']
     assert c.organization['state']!='running'
     timings=c.recording_session['report']['timings']
     assert timings.keys()=={'lock_wait','explanations','source_intake','consolidation',
                             'compile_and_index','image_audit','organization_total'}
     assert 0<timings['explanations']<=timings['organization_total']
+
+
+def test_interrupted_organization_keeps_last_measured_phase_on_disk(controller,monkeypatch):
+    import json
+    c=controller
+    c.observer.ingest(Action('click_left',{'target':[5,5]},[],1),Image.new('RGB',(40,40)))
+    saved=c.save_recording()
+    def interrupted():
+        c._organization_stage('consolidation','画像を照合中')
+        c.stop()
+        return {'state':'cancelled'}
+    monkeypatch.setattr(c,'dream',interrupted)
+    result=c.organize_recording()
+    persisted=json.loads(c.recording_path.read_text(encoding='utf8'))
+    assert result['state']==persisted['state']=='interrupted'
+    assert saved['observation_ids']==result['observation_ids']
+    checkpoint=persisted['organization_checkpoint']
+    assert checkpoint['stage']=='consolidation' and checkpoint['seconds']['consolidation']>0
+    assert 'report' not in persisted
 
 
 def test_pending_knowledge_is_visible_and_survives_restart(controller,monkeypatch):
@@ -244,10 +352,9 @@ def test_fresh_native_session_requires_recording_and_audio_opt_in(tmp_path, monk
         assert c.observer.hook is None
         started = []
         monkeypatch.setattr(c.observer, 'start', lambda emergency: started.append('hook'))
-        monkeypatch.setattr(c.observer, 'first_look', lambda: started.append('frame'))
         c.start_recording()
         assert c.recording and c.recording_session['state'] == 'recording'
-        assert started == ['hook', 'frame']
+        assert started == ['hook']
         assert not c.microphone
     finally:
         c.close()

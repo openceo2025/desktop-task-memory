@@ -53,11 +53,14 @@ class Store:
                 id TEXT PRIMARY KEY, origin_node_id TEXT NOT NULL REFERENCES nodes(id),
                 data TEXT NOT NULL, deleted_at TEXT, created_at TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS active_observation_time ON observations(created_at,id)
+                WHERE deleted_at IS NULL;
             CREATE TABLE IF NOT EXISTS node_observations (
                 node_id TEXT NOT NULL REFERENCES nodes(id),
                 observation_id TEXT NOT NULL REFERENCES observations(id),
                 PRIMARY KEY(node_id, observation_id)
             );
+            CREATE INDEX IF NOT EXISTS observation_owner ON node_observations(observation_id,node_id);
             CREATE TABLE IF NOT EXISTS node_signatures (
                 node_id TEXT PRIMARY KEY REFERENCES nodes(id),
                 signature TEXT NOT NULL
@@ -389,6 +392,31 @@ class Store:
                 "deleted_observations": self._conn.execute("SELECT COUNT(*) FROM observations WHERE deleted_at IS NOT NULL").fetchone()[0],
                 "events": self._conn.execute("SELECT COUNT(*) FROM events").fetchone()[0],
             }
+
+    def graph_view(self, *, embeddings=True):
+        """Fetch display records in batches without rereading each node's history."""
+        projection = "data" if embeddings else "json_remove(data,'$.embedding')"
+        with self._lock:
+            node_rows = self._conn.execute(
+                f"SELECT id,{projection} FROM nodes WHERE merged_into IS NULL ORDER BY created_at,id").fetchall()
+            images = self._conn.execute("""
+                SELECT m.node_id,o.id,o.deleted_at,json_extract(o.data,'$.screenshot_path'),
+                       json_extract(o.data,'$.raw_event.outcomes[#-1].screenshot_path')
+                FROM node_observations m JOIN observations o ON o.id=m.observation_id
+                JOIN nodes n ON n.id=m.node_id WHERE n.merged_into IS NULL
+                ORDER BY n.created_at,n.id,o.created_at,o.id""").fetchall()
+            edge_rows = self._conn.execute("SELECT data FROM edges ORDER BY created_at,id").fetchall()
+        nodes = {key:{**json.loads(data),'observation_image':None,'observation_after':None}
+                 for key,data in node_rows}
+        archived = []
+        for key,oid,deleted,before,after in images:
+            if deleted:
+                archived.append({'id':oid,'label':nodes[key]['label'],'image_path':before})
+            else:
+                nodes[key]['observation_image'] = before
+                if after:
+                    nodes[key]['observation_after'] = after
+        return list(nodes.values()), [json.loads(r[0]) for r in edge_rows], archived
 
     def edge_adjustment(self, edge_id: str, context: str) -> tuple[float, bool]:
         with self._lock:

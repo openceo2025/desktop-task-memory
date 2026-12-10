@@ -38,7 +38,20 @@ def test_equal_values_do_not_erase_distinct_roles_or_dates():
     assert not physical_fields_match([{'role':'target_date','value_type':'date','value':'2026-10-28'}],values)
 
 
-@pytest.mark.parametrize('text',['出勤25:00','退勤17:99','対象日2026-02-30','出勤8:30、出勤9:30'])
+@pytest.mark.parametrize('seen,value',[('0807','08:07'),('08 07','08:07'),('17;15','17:15'),('8:30','08:30'),
+                                        ('09・11','09:11'),('09･11','09:11'),('17：39','17:39'),
+                                        ('2507',None),('807',None),('08:7',None),('08:07:00',None)])
+def test_time_read_from_screen_tolerates_only_a_lost_separator(seen,value):
+    # Japanese Windows OCR read a visible "08:07" as "0807" and "09:11" as "09・11".
+    assert typed_value(seen,'time')==value
+
+
+def test_date_read_from_screen_tolerates_the_long_vowel_hyphen():
+    assert typed_value('2026ー12ー03','date')=='2026-12-03'
+    assert typed_value('2026ー02ー30','date') is None
+
+
+@pytest.mark.parametrize('text',['出勤25:00','退勤17:99','対象日2026-02-30','出勤8:30、出勤9:30','出勤0830','退勤17.15'])
 def test_invalid_or_ambiguous_assignments_are_not_sent_to_selector(text):
     with pytest.raises(ValueError):request_values(text)
 
@@ -47,8 +60,11 @@ def test_invalid_or_ambiguous_assignments_are_not_sent_to_selector(text):
 def form(tmp_path):
     images={};words={};font=ImageFont.truetype('C:/Windows/Fonts/arial.ttf',22)
     rects=[[210,100,160,42],[210,190,160,42]];window=[0,0,620,350]
-    def scene(values=('',''),focus=None,labels=('Start time','End time'),shift=0):
+    def scene(values=('',''),focus=None,labels=('Start time','End time'),shift=0,status=None):
         image=Image.new('RGB',(620,350),'#ececf0');draw=ImageDraw.Draw(image);matches=[]
+        if status:
+            draw.text((25,280),status,font=font,fill='black')
+            matches.append(VisualMatch(draw.textbbox((25,280),status,font=font),1,'fixture',status))
         draw.rectangle((0,0,619,40),fill='#253b61');draw.text((20,8),'Timesheet',font=font,fill='white')
         for i,((x,y,w,h),label,value) in enumerate(zip(rects,labels,values)):
             y+=shift;draw.text((25,y+8),label,font=font,fill='black')
@@ -95,9 +111,9 @@ def test_pixel_fields_distinguish_equal_values_and_relayout(form):
     assert locate(f.scene(('08:30','17:15'),0,labels=('End time','End time')),f.window,f.grounder,field) is None
 
 
-def _tab_recording(f,values=('08:30','17:15'),commit='enter'):
+def _tab_recording(f,values=('08:30','17:15'),commit='enter',status=None):
     empty=f.scene();start=f.scene(focus=0);first=f.scene((values[0],''),0)
-    second=f.scene((values[0],''),1);filled=f.scene(values,1);done=f.scene(values)
+    second=f.scene((values[0],''),1);filled=f.scene(values,1);done=f.scene(values,status=status)
     f.record('click_left',{'target':[280,120]},empty,start)
     before=start
     for index,char in enumerate(values[0]):
@@ -111,6 +127,72 @@ def _tab_recording(f,values=('08:30','17:15'),commit='enter'):
     if commit=='enter':f.record('key_chord',{'keys':['enter']},filled,done)
     else:f.record('click_left',{'target':[490,290]},filled,done)
     return f.passive.observations()
+
+
+def _result_texts(f,records):
+    from r10a.business import BusinessMemory
+    business=BusinessMemory(f.passive,':memory:')
+    try:
+        goals,_=f.passive.goals(records,lambda:None)
+        return [g['completion']['text_evidence'] for g in business._extra_goals(records,goals,lambda:None)]
+    finally:business.close()
+
+
+@pytest.mark.parametrize('status,expected',[('Saved',['Saved']),(None,['17:15'])])
+def test_partly_typed_and_tab_committed_values_are_not_separate_results(form,status,expected):
+    # Every keystroke frame shows new text, but only the run's visible result
+    # (or, without one, the last typed value) is an observed outcome.
+    records=_tab_recording(form,status=status)
+    assert _result_texts(form,records)==expected
+    fields=extract_physical_fields(form.passive,records)
+    assert [(f['role'],f['canonical_value'],f['commit_method']) for f in fields]==[
+        ('start_time','08:30','tab'),('end_time','17:15','enter')]
+
+
+def test_each_enter_result_in_one_keyboard_run_stays_a_result(form):
+    f=form;before=f.scene()
+    f.record('click_left',{'target':[280,120]},before,f.scene(focus=0));before=f.scene(focus=0)
+    status=None
+    for word in ('abc','def'):
+        for index in range(len(word)):
+            after=f.scene((word[:index+1],''),0,status=status)
+            f.record('key_chord',{'keys':[word[index]]},before,after);before=after
+        status='Sent '+word;after=f.scene(focus=0,status=status)
+        f.record('key_chord',{'keys':['enter']},before,after);before=after
+    assert _result_texts(f,f.passive.observations())==['Sent abc','Sent def']
+
+
+def test_nightly_field_sections_keep_value_variation_between_separate_days(form):
+    from contextlib import closing
+    from datetime import datetime,timedelta,timezone
+    from r10a.embedding import MODEL_ID
+    from r10a.knowledge_schema import canonical
+    from r10a.knowledge_store import KnowledgeStore
+    from r10a.nightly_memory import publish_verification_copy
+
+    class Embedder:
+        model_id = MODEL_ID
+        dimension = 768
+
+        def encode(self, **kwargs):
+            return [1.]+[0.]*767
+
+    start = datetime.now(timezone.utc).replace(hour=12)
+    for i,(_,obs) in enumerate(_tab_recording(form)):
+        obs.created_at = (start-timedelta(days=4)+timedelta(seconds=i)).isoformat()
+        with form.store.transaction():
+            form.store._conn.execute('UPDATE observations SET created_at=?,data=? WHERE id=?',
+                                     (obs.created_at,canonical(obs.to_dict()),obs.id))
+    with closing(KnowledgeStore(form.tmp/'knowledge.sqlite3')) as knowledge:
+        first = publish_verification_copy(knowledge,form.store.path,embedder=Embedder(),ocr=form.passive.ocr,wall=lambda:start)
+        assert first['state']=='complete',first
+        recorded = _tab_recording(form,values=('08:45','17:30'))
+        second = publish_verification_copy(knowledge,form.store.path,embedder=Embedder(),ocr=form.passive.ocr,wall=lambda:start+timedelta(days=1))
+        assert second['state']=='complete',second
+        fields = knowledge.read_revision()['physical_fields']
+        assert fields==extract_physical_fields(form.passive,recorded)
+        assert {field['role']:field['observed_values'] for field in fields}=={
+            'start_time':['08:30','08:45'],'end_time':['17:15','17:30']}
 
 
 @pytest.mark.parametrize('commit',['enter','click'])

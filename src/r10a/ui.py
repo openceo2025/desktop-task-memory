@@ -61,6 +61,7 @@ EVENT_LABELS = {"observed": "観察", "action_result": "実行結果", "need_hel
 
 EVENT_LABELS.update(recording_boundary='記録の区切り',recording_gap='記録の欠落',recording_error='記録の失敗',entry_unresolved='入口が未確定')
 EVENT_LABELS.update(business_finished='業務の結果',business_stage='業務の手順')
+EVENT_LABELS.update(speech_screen='声と画面')
 REASON_LABELS={'own_window':'アプリの画面操作','explicit_reset':'記録のリセット','execution_requested':'実行開始',
                'execution_finished':'実行終了','stale_before_frame':'前の画像が古い','missing_before_frame':'前の画像がない',
                'before_frame_missing_or_stale':'前の画像がないか古い','input_processing_failed':'入力記録に失敗',
@@ -316,7 +317,7 @@ class App:
         self._details_shown = False
         self.commands = CommandQueue(controller)
         from .ui_snapshot import SnapshotWorker
-        self.snapshot_worker=SnapshotWorker(controller.snapshot)
+        self.snapshot_worker=SnapshotWorker(getattr(controller,'display_snapshot',controller.snapshot))
         self._last_live_state=None
         self._last_render_second=None
         self.overlay = AttentionOverlay(self.root)
@@ -511,16 +512,56 @@ class App:
         self.organization_bar = ttk.Progressbar(self.organization_card, mode='indeterminate')
         self._organization_animating = False
 
+    # The details keep at least this height; a shorter window scrolls them
+    # instead of squeezing the panels until their buttons disappear.
+    DETAILS_MIN_HEIGHT = 660
+
+    def _scrolling_details(self) -> tk.Frame:
+        """The details as one vertically scrolling page inside ``self.details``."""
+        canvas = tk.Canvas(self.details, bg=COLORS["bg"], highlightthickness=0)
+        scroll = ttk.Scrollbar(self.details, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        body = tk.Frame(canvas, bg=COLORS["bg"])
+        window = canvas.create_window((0, 0), window=body, anchor="nw")
+
+        def fit(event: tk.Event | None = None) -> None:
+            width, height = canvas.winfo_width(), max(canvas.winfo_height(), self.DETAILS_MIN_HEIGHT)
+            canvas.itemconfigure(window, width=width, height=height)
+            canvas.configure(scrollregion=(0, 0, width, height))
+            needed = canvas.winfo_height() < self.DETAILS_MIN_HEIGHT
+            if needed and not scroll.winfo_ismapped():
+                scroll.pack(side="right", fill="y", before=canvas)
+            elif not needed and scroll.winfo_ismapped():
+                scroll.pack_forget()
+                canvas.yview_moveto(0)
+
+        def wheel(event: tk.Event) -> None:
+            widget = event.widget
+            if (not isinstance(widget, tk.Misc) or not str(widget).startswith(str(self.details))
+                    or not scroll.winfo_ismapped()):
+                return
+            # Lists, texts and other canvases scroll themselves.
+            if isinstance(widget, (tk.Text, tk.Listbox, ttk.Treeview)) or (isinstance(widget, tk.Canvas) and widget is not canvas):
+                return
+            canvas.yview_scroll(-int(event.delta / 120) or (-1 if event.delta > 0 else 1), "units")
+
+        canvas.bind("<Configure>", fit)
+        self.root.bind_all("<MouseWheel>", wheel, add="+")
+        self.details_canvas = canvas
+        return body
+
     def _build_details(self) -> None:
         """Everything that is not part of the daily record → save → organize flow."""
         self.details = tk.Frame(self.root, bg=COLORS["bg"])
-        controls = self._panel(self.details, padx=14, pady=7)
+        page = self._scrolling_details()
+        controls = self._panel(page, padx=14, pady=7)
         controls.pack(fill="x", padx=16, pady=(8, 0))
         self.mode_badge = self._label(controls, "接続中", bold=True)
         self.mode_badge.pack(side="left", padx=(0, 12))
         ttk.Button(controls,text='完全オフ',command=self._off).pack(side='left')
         ttk.Button(controls, text="接続状態", command=self._connection_details).pack(side="left", padx=8)
-        settings=self._panel(self.details,padx=14,pady=5)
+        settings=self._panel(page,padx=14,pady=5)
         settings.pack(fill='x',padx=16)
         self._label(settings,'設定',muted=True).pack(side='left',padx=(0,12))
         ttk.Checkbutton(settings,text='起動時に記録する',variable=self.record_on_start,
@@ -533,10 +574,10 @@ class App:
                         command=lambda: self._command("set_microphone", self.microphone.get())).pack(side="left", padx=8)
         ttk.Checkbutton(settings, text="視線表示", variable=self.show_overlay,
                         command=self._update_overlay).pack(side="left", padx=8)
-        self.recording_label=tk.Label(self.details,text='',anchor='w',bg=COLORS['bg'],fg=COLORS['accent'],padx=20,pady=6,wraplength=1100,justify='left')
+        self.recording_label=tk.Label(page,text='',anchor='w',bg=COLORS['bg'],fg=COLORS['accent'],padx=20,pady=6,wraplength=1100,justify='left')
         self.recording_label.pack(fill='x')
 
-        main = tk.PanedWindow(self.details, orient="horizontal", bg=COLORS["bg"],
+        main = tk.PanedWindow(page, orient="horizontal", bg=COLORS["bg"],
                               sashwidth=7, bd=0, opaqueresize=True)
         left = self._panel(main, padx=14, pady=12)
         center = self._panel(main, padx=8, pady=8)
@@ -547,7 +588,7 @@ class App:
         self._build_left(self._scroll_panel(left))
         self._build_center(center)
         self._build_right(self._scroll_panel(right))
-        self._build_timeline(self.details)
+        self._build_timeline(page)
         main.pack(fill="both", expand=True, padx=16)
 
     def _build_left(self, parent: tk.Frame) -> None:
@@ -646,7 +687,7 @@ class App:
         self._label(memory, "眠っている間に、記憶を整える", size=13, bold=True).pack(anchor="w")
         self._label(memory, "後から話した説明を過去の画面・操作と照合し、証拠を残して記憶を整理します。\n画面を操作するリハーサルは、選んだノードから明示的に開始します。",
                     muted=True, justify="left", wraplength=580).pack(fill="x", pady=(8, 12))
-        self.dream_button = ttk.Button(memory, text="記録を終了して整理／整理を再試行", command=lambda: self._command("organize_recording"), style="Accent.TButton")
+        self.dream_button = ttk.Button(memory, text="全履歴から手順を整理", command=lambda: self._command("organize_recording"), style="Accent.TButton")
         self.dream_button.pack(anchor="w")
         self.dream_result = self._text(memory, height=5, state="disabled")
         self.dream_result.pack(fill="x", pady=12)
@@ -739,10 +780,11 @@ class App:
 
     def _command(self, method: str, *args: Any, urgent: bool = False, **kwargs: Any) -> None:
         if not self._updating:
-            if method in ('finish_recording', 'organize_recording'):
+            if method in ('save_recording', 'organize_recording'):
                 self._organization_error = None
-                self._organization_queued = {'id': 'queued', 'state': 'running',
-                    'started_monotonic': time.monotonic(), 'detail': '終了と整理を受け付けました。記録を保存しています。'}
+                saving=method=='save_recording'
+                self._organization_queued = {'id': 'queued', 'state': 'running','stage':'saving' if saving else 'waiting',
+                    'started_monotonic': time.monotonic(), 'detail': '記録を保存しています。' if saving else '全履歴の手順整理を受け付けました。'}
                 self._render_organization(self._organization_queued)
             self.commands.submit(method, *args, urgent=urgent, **kwargs)
 
@@ -786,7 +828,7 @@ class App:
         recording=self.snapshot.get('recording',False) and self.snapshot.get('observing',False)
         self._recording_pending_kind='finish' if recording else 'start'
         self._start_notice_due=not recording
-        self._command('finish_recording' if recording else 'start_recording')
+        self._command('save_recording' if recording else 'start_recording')
 
     def _stop_recording_for_secret(self):
         """The same full off as 「完全オフ」, offered where a password is about to be typed."""
@@ -814,10 +856,21 @@ class App:
         """Recording items for てるてる's right-click and tray menus, from the current state."""
         key=self._home.get('key')
         if key=='recording':
-            return [('記録を終了して整理',self._toggle_recording),
+            return [('記録を終了して保存',self._toggle_recording),
                     ('記録を止める（パスワード入力前）',self._stop_recording_for_secret)]
         if key in ('idle','off','error'):return [('記録を開始',self._toggle_recording)]
         return []
+
+    def _tell_input_state(self, state):
+        """てるてる says once that a recording has stopped receiving input, and
+        once that it receives it again: the main window is rarely in view."""
+        lost=bool(state.get('input_lost'))
+        if lost==getattr(self,'_input_lost_told',False):return
+        from .home_view import INPUT_LOST_NOTICE, INPUT_BACK_NOTICE
+        notify=getattr(self.execution_overlay,'notify',None)
+        if notify and (lost or state['key']=='recording'):
+            if notify(INPUT_LOST_NOTICE if lost else INPUT_BACK_NOTICE) is False:return   # hidden for now: say it later
+        self._input_lost_told=lost
 
     def _render_home(self, snapshot, organization):
         from .home_view import home_state, start_notice
@@ -831,6 +884,7 @@ class App:
             self._start_notice_due=False
             notify=getattr(self.execution_overlay,'notify',None)
             if notify and state['key']=='recording':notify(start_notice(snapshot))
+        self._tell_input_state(state)
         color=COLORS[state['color']]
         if self._changed('home_text',[state['title'],state['detail'],state['warning'],state['color']]):
             self.home_title.configure(text=state['title'],fg=COLORS['text'] if state['color']=='muted' else color)
@@ -889,7 +943,15 @@ class App:
             self.details_button.configure(text='詳しい操作 ▾')
             self.root.minsize(640,240)
             self.root.geometry('')
+        opened=bool(shown) and not self._details_shown
         self._details_shown=bool(shown)
+        if opened:
+            # Folded, these were not drawn; draw them from the current state
+            # and read a fresh one now rather than at the folded interval.
+            for name in self.HEAVY_VIEWS:self._signatures.pop(name,None)
+            if getattr(self,'snapshot',None):self.root.after_idle(lambda:self.snapshot and self._render(self.snapshot))
+            worker=getattr(self,'snapshot_worker',None)
+            if worker is not None and hasattr(worker,'wake'):worker.wake()
         if save:
             self._view_prefs['details']=self._details_shown
             self._save_view_prefs()
@@ -933,9 +995,10 @@ class App:
         key=self._home.get('key')
         questions={'recording':'記録中です。終了すると記録はそこで止まります。\n'
                                'それまでに保存した操作は残りますが、まだ整理されていません。\n'
-                               '普段は「記録を終了して整理」を押し、整理が終わってから終了します。\n\nアプリを終了しますか？',
+                               '普段は「記録を終了して保存」を押し、保存を確認してから終了します。\n\nアプリを終了しますか？',
                    'organizing':'記憶を整理しています。終了すると整理は中断されます。\n'
-                                '記録は消えません。次回「記録を終了して整理／整理を再試行」で整理し直せます。\n\nアプリを終了しますか？'}
+                                '記録は消えません。次回「全履歴から手順を整理」で再試行できます。\n\nアプリを終了しますか？',
+                   'pending':'記録の開始または保存の途中です。終了すると、処理中の入力や最後の結果画面を保存できない場合があります。\n\nアプリを終了しますか？'}
         if key in questions:
             self._show_recording_workspace()
             if not messagebox.askyesno('アプリを終了',questions[key],icon='warning',default='no',parent=self.root):
@@ -1447,11 +1510,15 @@ class App:
         while True:
             try:
                 method, result, error = self.commands.results.get_nowait()
-                if method in ('finish_recording', 'organize_recording'):
+                # A finished command changes state: read it now, not at the interval.
+                if hasattr(self.snapshot_worker,'wake') and method not in {
+                        "set_own_window","set_own_region","set_execution_region","set_execution_regions","probe_connections"}:
+                    self.snapshot_worker.wake()
+                if method in ('save_recording', 'organize_recording'):
                     self._organization_queued = None
                     if error:
                         self._organization_error = {'state': 'failed', 'detail': str(error)}
-                if method in ('set_observing','start_recording','finish_recording'):self._recording_pending=False
+                if method in ('set_observing','start_recording','save_recording'):self._recording_pending=False
                 if method=='request' and (error or not result):
                     self.execution_overlay.rejected(str(error) if error else self.controller.status)
             except queue.Empty:
@@ -1469,7 +1536,7 @@ class App:
                 self.notice.configure(text=f"{method}: {error}", fg=COLORS["red"])
             elif method=='set_enabled' and result:
                 self.execution_overlay.resumed()
-            elif method in ('finish_recording', 'organize_recording'):
+            elif method in ('save_recording', 'organize_recording'):
                 from .organization import organization_notice
                 notice = organization_notice(self.controller.organization)
                 if notice:
@@ -1507,6 +1574,14 @@ class App:
             elif method not in {"set_own_window", "set_own_region", "set_execution_region", "probe_connections"}:
                 self.notice.configure(text="反映しました。", fg=COLORS["muted"])
         try:
+            # Minimized or hidden, the full state is read less often and the
+            # live preview image is not made at all.
+            try:visible=self.root.state()!='iconic' and bool(self.root.winfo_viewable())
+            except Exception:visible=True
+            details=getattr(self,'_details_shown',False)
+            self.snapshot_worker.interval=(2. if details else 5.) if visible else 10.
+            if hasattr(self.controller,'preview_wanted'):
+                self.controller.preview_wanted=bool(visible and details and self._preview_tab_shown())
             result=self.snapshot_worker.take()
             if result:
                 snapshot,error=result
@@ -1517,7 +1592,9 @@ class App:
             second=int(time.monotonic())
             if self.snapshot and (result or live!=self._last_live_state or second!=self._last_render_second):
                 self.snapshot={**self.snapshot,**live}
-                self._render(self.snapshot)
+                self._render_full=bool(result)
+                try:self._render(self.snapshot)
+                finally:self._render_full=True
                 self._last_live_state=live;self._last_render_second=second
         except Exception as exc:
             self.status_label.configure(text=f"状態の取得に失敗しました: {exc}", fg=COLORS["red"])
@@ -1550,7 +1627,19 @@ class App:
         self._signatures[name] = signature
         return changed
 
+    def _preview_tab_shown(self) -> bool:
+        try:return self.tabs.index("current") == 0
+        except Exception:return False
+
+    # Drawn only while 「詳しい操作」 is open, from a newly read full state.
+    HEAVY_VIEWS = ("messages", "graph", "timeline", "trash", "preview")
+
     def _render(self, snapshot: dict[str, Any]) -> None:
+        """A newly read state is drawn in full (``_render_full``). The
+        once-a-second live refresh only updates the card, texts and buttons;
+        graphs, the history strip and other drawings wait for a new full
+        state, and are not drawn while 「詳しい操作」 is folded."""
+        heavy = getattr(self, "_render_full", True) and self._details_shown
         self._updating = True
         try:
             mode = snapshot.get("mode", "off")
@@ -1589,13 +1678,18 @@ class App:
             self._render_home(snapshot,organization)
             session=snapshot.get('recording_session') or {}
             from .recording_report import recording_origin,recording_detail,teaching_notice
-            labels={'recording':'記録中','waiting':'整理待ち','organizing':'整理中','complete':'整理完了','failed':'整理失敗','interrupted':'中断','deferred':'整理保留','empty':'記録なし'}
+            labels={'recording':'記録中','saved':'保存済み','waiting':'整理待ち','organizing':'整理中','complete':'整理完了','failed':'整理失敗','interrupted':'中断','deferred':'整理保留','empty':'記録なし'}
             state_label=labels.get(session.get('state'),'記録待ち')
             if session.get('state')=='complete' and session.get('pending'): state_label='操作整理済み・未処理あり'
-            text=f"{recording_origin(session)} · {state_label} · 保存 {len(session.get('observation_ids',[]))}操作 · 整理対象 {session.get('target_observations',0)}操作（過去分を含む） · 未整理・保留 {'あり' if session.get('pending') else 'なし'}"
+            text=f"{recording_origin(session)} · {state_label} · 保存 {len(session.get('observation_ids',[]))}操作"
+            if session.get('state')=='saved':
+                text+=' · 全履歴の手順整理は後で行えます'
+            elif session.get('target_observations'):
+                text+=f" · 整理対象 {session['target_observations']}操作（過去分を含む） · 未整理・保留 {'あり' if session.get('pending') else 'なし'}"
             execution_saved=session.get('execution_observations',0)
             if execution_saved:text+=f' · うちアプリの実行 {execution_saved}操作'
-            text+=f" · 検索索引待ち {session.get('pending_index_observations',0)}操作"
+            if 'pending_index_observations' in session:
+                text+=f" · 検索索引待ち {session['pending_index_observations']}操作"
             knowledge=snapshot.get('knowledge') or {}
             remaining=knowledge.get('holdout',{}).get('deferred',session.get('pending_knowledge_observations',0))
             text+=f" · 画像の検証待ち {remaining}件 · 記録対象はメインモニター"
@@ -1645,7 +1739,7 @@ class App:
             constraints = session.get("constraints") or []
             self.goal_label.configure(text="目的: " + str(goal) + ("\n条件: " + " / ".join(map(str, constraints)) if constraints else ""))
             messages = session.get("messages") or snapshot.get("messages") or []
-            if self._changed("messages", messages):
+            if heavy and self._changed("messages", messages):
                 lines = []
                 for message in messages[-80:]:
                     if isinstance(message, dict):
@@ -1681,23 +1775,24 @@ class App:
                 if self.selected_candidate not in candidate_ids:
                     self.selected_candidate = None
                 self._draw_candidates()
-            if self._changed("graph", [nodes, edges, snapshot.get("route"),snapshot.get('retrospective_links'),snapshot.get('route_learning')]):
+            if heavy and self._changed("graph", [nodes, edges, snapshot.get("route"),snapshot.get('retrospective_links'),snapshot.get('route_learning')]):
                 self._draw_graph()
                 self._update_node_tree(nodes)
-            if self._changed("timeline", snapshot.get("timeline") or []):
+            if heavy and self._changed("timeline", snapshot.get("timeline") or []):
                 self._draw_timeline(snapshot.get("timeline") or [])
             path = (pending or {}).get("image_path") or snapshot.get("latest_frame_path")
-            try:
-                frame_stamp = Path(path).stat().st_mtime_ns if path else None
-            except OSError:
-                frame_stamp = None
-            preview_state = [mode == "off", path, frame_stamp, snapshot.get("focus"), snapshot.get("target"), self.selected_evidence]
-            if self._changed("preview", preview_state):
-                self._draw_preview()
+            if self._details_shown:
+                try:
+                    frame_stamp = Path(path).stat().st_mtime_ns if path else None
+                except OSError:
+                    frame_stamp = None
+                preview_state = [mode == "off", path, frame_stamp, snapshot.get("focus"), snapshot.get("target"), self.selected_evidence]
+                if self._changed("preview", preview_state):
+                    self._draw_preview()
             self._update_selected_node()
             self._render_connections()
             trash = snapshot.get("trash") or snapshot.get("archived_observations") or []
-            if self._changed("trash", trash):
+            if heavy and self._changed("trash", trash):
                 selection = self.trash_tree.selection()
                 self.trash_tree.delete(*self.trash_tree.get_children())
                 for entry in trash:
@@ -2101,7 +2196,7 @@ class App:
                             "1.「記録を開始」を押し、普段どおり仕事をします。\n"
                             "2. パスワードや見せたくない情報を入力する前は「記録を止める（パスワード入力前）」。\n"
                             "   キー入力もそのまま記録されます。入力が終わったら「記録を開始」。\n"
-                            "3. 一段落したら「記録を終了して整理」。整理中もPCは使えます。\n"
+                            "3. 一段落したら「記録を終了して保存」。詳しい手順を作るときは「記憶の整理」→「全履歴から手順を整理」。\n"
                             "4. 終わるときは「アプリを終了」。× は画面をしまうだけで、アプリは動いたままです。\n"
                             "   戻すときはタスクバーのアプリ、またはてるてるを右クリック →「記録画面」。\n"
                             "てるてるの右クリックでも、記録の開始・終了・停止ができます。\n"
@@ -2120,7 +2215,7 @@ class App:
                             "音声は「音声を聞く」で切り替えます。\n"
                             "記録対象はメインモニターです。動画保存は行いません。\n\n"
                             "依頼実行中の緊急停止: F12 / 実行中に表示される停止パネル\n"
-                            "記録終了:「記録を終了して整理」\n完全オフ:「詳しい操作」の「完全オフ」を押す\n"
+                            "記録終了:「記録を終了して保存」\n完全オフ:「詳しい操作」の「完全オフ」を押す\n"
                             "オフ中は、画面・音声・入力の観察、操作、学習を停止します。", parent=self.root)
 
     def run(self) -> None:

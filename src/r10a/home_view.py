@@ -32,6 +32,21 @@ def recording_line(snapshot: dict[str, Any]) -> str:
     return line
 
 
+def input_lost(snapshot: dict[str, Any]) -> float:
+    """Seconds for which no input has reached R10, once that is worth saying:
+    starting the input hooks again takes well under two seconds."""
+    state = (snapshot.get('recording_health') or {}).get('input') or {}
+    down = state.get('down_for') or 0
+    return down if state.get('receiving') is False and down >= 2 else 0
+
+
+INPUT_LOST = ('いまの操作は記録されていません（入力の受け口が止まっています）。自動で起動し直しています。\n'
+              '1分たっても戻らないときは「記録を終了して保存」を押し、アプリを起動し直してください。')
+INPUT_LOST_NOTICE = ('いまの操作は記録されていません。入力の受け口を起動し直しています。\n'
+                     '戻ったらお知らせします。')
+INPUT_BACK_NOTICE = '入力の記録が戻りました。止まっていた間の操作は記録されていません。'
+
+
 def voice_line(snapshot: dict[str, Any]) -> str:
     """Whether what is said is kept, and whether it can be transcribed now."""
     voice = snapshot.get('voice') or {}
@@ -52,6 +67,9 @@ def organize_line(snapshot: dict[str, Any]) -> str:
     session = snapshot.get('recording_session')
     if not session:
         return ''
+    if session.get('state') == 'saved':
+        count=len(session.get('observation_ids') or [])
+        return f'今回の{count}操作を保存済みです。Codexから記録を参照できます。全履歴の手順整理は任意です。'
     voice = snapshot.get('voice') or {}
     left = []
     if session.get('state') == 'deferred':
@@ -89,22 +107,22 @@ def home_state(snapshot: dict[str, Any], *, organization: dict[str, Any] | None 
     `command_pending` is 'start' or 'finish' while that recording command has
     not answered yet. `primary` is (label, action, enabled) or None;
     `secondary` is a tuple of (label, action). The recording button labels
-    match the company checklist (「記録を開始」「記録を終了して整理」).
+    match the company checklist (「記録を開始」「記録を終了して保存」).
     """
     mode = snapshot.get('mode', 'off')
     observing = bool(snapshot.get('observing', mode != 'off'))
     recording = bool(snapshot.get('recording') and observing)
     organization = organization if organization is not None else snapshot.get('organization') or {}
-    # finish_recording answers only after organizing, so organizing wins over pending.
-    organizing = mode == 'organizing' or (organization or {}).get('state') == 'running'
+    saving = organization.get('state') == 'running' and organization.get('stage') == 'saving'
+    organizing = mode == 'organizing' or (organization.get('state') == 'running' and not saving)
     state = {'key': 'idle', 'title': '記録していません', 'detail': '', 'color': 'muted',
              'warning': '', 'primary': ('記録を開始', 'toggle_recording', True), 'secondary': ()}
     if organizing:
         state.update(key='organizing', title='整理中', color='blue',
                      detail='この間もPCは使えます（操作は記録されません）。整理中はアプリを終了しないでください。',
                      primary=('整理中…', None, False), secondary=(('整理を中断', 'stop'),))
-    elif command_pending:
-        finishing = command_pending == 'finish'
+    elif command_pending or saving:
+        finishing = command_pending == 'finish' or saving
         label = '終了処理中…' if finishing else '記録を開始中…'
         state.update(key='pending', title=label, color='blue',
                      detail='記録を保存しています。' if finishing else '記録の準備をしています。',
@@ -128,8 +146,11 @@ def home_state(snapshot: dict[str, Any], *, organization: dict[str, Any] | None 
                      detail='普段どおり仕事をしてください。メインモニターの操作を記録しています。\n'
                             + recording_line(snapshot),
                      warning=SECRET_WARNING,
-                     primary=('記録を終了して整理', 'toggle_recording', True),
+                     primary=('記録を終了して保存', 'toggle_recording', True),
                      secondary=(('記録を止める（パスワード入力前）', 'stop_recording'),))
+        if input_lost(snapshot):
+            state.update(title='記録中（入力を記録できていません）', input_lost=True,
+                         detail=INPUT_LOST + '\n' + recording_line(snapshot))
         if 'voice' in snapshot:
             state['detail'] += '\n' + voice_line(snapshot)
             state['secondary'] += (voice_button(snapshot),)

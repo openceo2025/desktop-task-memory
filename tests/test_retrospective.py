@@ -154,6 +154,61 @@ def test_new_fragment_revokes_old_partial_group_until_reconsolidated(memory):
     assert not memory.recall.links()
 
 
+def test_cached_groups_resume_and_unrelated_input_does_not_reclassify(memory):
+    from r10a.model import ModelUnavailable
+
+    _, target = memory.observe(10,'red')
+    for at in range(100,2100,20):
+        memory.observe(at,'red')
+        memory.utterance('Alphaの使用量',at,at+1)
+
+    class Classifier(Selector):
+        calls = 0
+        stop_at = 51
+
+        def select(self,*args,**kwargs):
+            self.calls += 1
+            if self.calls == self.stop_at:
+                raise ModelUnavailable('GPU unplugged')
+            kind = 'narration' if self.calls==1 else 'chat'
+            return Selection(kind,{kind:1.},'fixture',False)
+
+    selector = Classifier()
+    with pytest.raises(ModelUnavailable,match='unplugged'):
+        memory.recall.run(selector,cache_identity='fixture-v1')
+
+    first = []
+    resumed = memory.recall.run(selector,cache_identity='fixture-v1',on_link=first.append)
+    assert resumed['reused_groups']==50 and resumed['reclassified_groups']==50
+    assert selector.calls==101 and len(first)==1
+    assert first[0]['references'][0]['observation_id']==target.id
+
+    memory.observe(3000,'blue')
+    after = []
+    result = memory.recall.run(selector,cache_identity='fixture-v1',on_link=after.append)
+    assert result['reused_groups']==100 and result['reclassified_groups']==0
+    assert selector.calls==101 and first==after
+
+
+def test_cached_classification_survives_new_earlier_evidence(memory):
+    _, target = memory.observe(10,'red')
+    memory.observe(100,'red')
+    utterance = memory.utterance('Alpha',100,101)
+    selector = Selector()
+    before = []
+    memory.recall.run(selector,cache_identity='fixture-v1',on_link=before.append)
+    assert before[0]['references'][0]['phase']=='before'
+    memory.store.attach_outcome(target.id,target.screenshot_path,captured_at=11)
+    after = []
+    result = memory.recall.run(selector,cache_identity='fixture-v1',on_link=after.append)
+    assert result['relinked_groups']==1 and result['reclassified_groups']==0
+    assert any(ref['phase']=='after' for ref in after[0]['references'])
+    memory.speech.review(utterance['id'],'雑談でした','chat')
+    after.clear()
+    memory.recall.run(selector,cache_identity='fixture-v1',on_link=after.append)
+    assert not after
+
+
 def test_before_context_alone_cannot_label_a_goal_action(memory):
     memory.observe(10,'red');memory.observe(100,'red');memory.utterance('Alpha',100,102)
     memory.recall.run(Selector())

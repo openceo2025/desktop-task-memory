@@ -24,7 +24,9 @@ $py = '.\.venv\Scripts\python.exe'
 
 The replay check exercises three simulated actions. The demo starts with a separate memory directory and a synthetic screen. It can be tried without downloading model weights.
 
-To record real work, start the application with `& $py run.py` or `Start-Desktop-Task-Memory.cmd`. Choose **記録を開始** (Start recording), then **記録を終了して整理** (Finish recording and organize). On a fresh installation, both recording and the microphone wait for you to enable them. During an agent run, press **F12** or use the displayed stop panel to stop execution.
+To record real work, start the application with `& $py run.py` or `Start-Desktop-Task-Memory.cmd`. Choose **記録を開始** (Start recording), then **記録を終了して保存** (Finish recording and save). On a fresh installation, both recording and the microphone wait for you to enable them. During an agent run, press **F12** or use the displayed stop panel to stop execution.
+
+Saved actions can be looked up right away. Turning the whole history into procedures and the 768-dimensional index is a separate, longer step: choose **全履歴から手順を整理** (Organize procedures from the whole history), or close the application and run `& $py run.py --nightly-now`, for example before leaving the PC overnight. Ctrl+C stops it, and the next run continues from what was finished. Text that looks like a password, a code or a token is never indexed; a procedure with no other words stays reachable by its time and ID, not by search.
 
 ## Local models and MCP
 

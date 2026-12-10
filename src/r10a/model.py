@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
@@ -193,9 +194,24 @@ class LocalSelector:
             Candidate('screen_and_tab','指定の画面・ページを表示することと、そのブラウザータブを左端・先頭に移すことの両方'),
             Candidate('other','これらに該当しない目的'),Candidate('ASK','依頼の完了条件が曖昧で判断できない')],decision='scope')
 
-    def classify_intent(self, text, candidates, context=''):
+    def classify_intent(self, text, candidates, context='', *, budget=None):
         """Classify a human utterance; do not ask the model for a PC action."""
-        return self.select(text, candidates, context=context, decision='intent')
+        options = {'budget': budget} if budget is not None else {}
+        return self.select(text, candidates, context=context, decision='intent', **options)
+
+    @contextmanager
+    def _request_lock(self, budget):
+        if budget is None:
+            with self._lock:
+                yield
+            return
+        while not self._lock.acquire(timeout=budget.timeout(.1)):
+            pass
+        try:
+            budget()
+            yield
+        finally:
+            self._lock.release()
 
     def select_business(self,goal,candidates,context=''):
         return self.select(goal,candidates,context=context,decision='business')
@@ -383,7 +399,7 @@ class LocalSelector:
             context=json.dumps({'recorded_endpoint':endpoint,'constraints':context},ensure_ascii=False),
             decision='coverage')
 
-    def select(self, goal: str, candidates: Sequence[Candidate], context: str = "", image=None,decision='next_action', *, images=()) -> Selection:
+    def select(self, goal: str, candidates: Sequence[Candidate], context: str = "", image=None,decision='next_action', *, images=(), budget=None) -> Selection:
         candidates = list(candidates)
         if not 1 <= len(candidates) <= 12:
             raise ValueError("Provide 1 to 12 finite candidates")
@@ -578,13 +594,16 @@ class LocalSelector:
             payload["model"] = self.model
         started = time.perf_counter()
         try:
-            with self._lock:
+            with self._request_lock(budget):
                 # llama.cpp returns the vocabulary's top N tokens, not just
                 # the grammar's options. A very unlikely ASK can fall outside
                 # 100. Fetch actual wider lists; never assign a missing score.
                 for limit in (100, 1000, 10000):
                     payload['top_logprobs'] = limit
-                    response = _request(self.url + "/v1/chat/completions", payload, self.timeout)
+                    timeout = self.timeout if budget is None else budget.timeout(self.timeout)
+                    response = _request(self.url + "/v1/chat/completions", payload, timeout)
+                    if budget is not None:
+                        budget()
                     choice = response.get("choices", [{}])[0]
                     entries = (choice.get("logprobs") or {}).get("content") or []
                     scores: dict[str, float] = {}
@@ -627,6 +646,8 @@ class LocalSelector:
                              "" if complete else "Candidate logprob list truncated; missing scores are unknown",
                              raw, model_probabilities, complete)
         except (ModelUnavailable, IndexError, TypeError, KeyError) as exc:
+            if budget is not None:
+                budget()
             return Selection(None, {}, "unavailable", True,
                              (time.perf_counter() - started) * 1000, str(exc), complete=False)
 

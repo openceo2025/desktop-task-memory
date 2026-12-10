@@ -9,6 +9,8 @@ class SnapshotWorker:
         self.interval=interval
         self.done=threading.Event()
         self.results=queue.Queue(maxsize=1)
+        # Read again before the interval ends (a window opened, a command done).
+        self.wakeup=threading.Event()
         self.thread=threading.Thread(target=self._work,name='r10-ui-snapshot',daemon=True)
         self.thread.start()
 
@@ -27,7 +29,12 @@ class SnapshotWorker:
             try:self.results.get_nowait()
             except queue.Empty:pass
             self.results.put_nowait(result)
-            if self.done.wait(self.interval):return
+            self.wakeup.wait(self.interval)
+            self.wakeup.clear()
+            if self.done.is_set():return
+
+    def wake(self):
+        self.wakeup.set()
 
     def take(self):
         try:return self.results.get_nowait()
@@ -35,3 +42,4 @@ class SnapshotWorker:
 
     def close(self):
         self.done.set()
+        self.wakeup.set()

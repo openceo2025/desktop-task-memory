@@ -227,7 +227,11 @@ class PetAdapter:
         def dismiss():
             self._organization_dismissed = progress.get('id')
             self.view.say('idle', '')
-        buttons = (('記録画面', self.show_main), ('整理を中断', self.stop)) if notice['busy'] else (('記録画面', self.show_main), ('閉じる', dismiss))
+        buttons = [('記録画面', self.show_main)]
+        if notice['busy'] and progress.get('stage')!='saving':
+            buttons.append(('整理を中断', self.stop))
+        elif not notice['busy']:
+            buttons.append(('閉じる', dismiss))
         self.view.say(notice['mood'], notice['title'] + '\n' + notice['detail'], buttons=buttons)
 
     def _render(self, pending):

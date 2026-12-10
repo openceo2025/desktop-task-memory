@@ -119,6 +119,9 @@ def test_main_window_keeps_the_rejection_and_saved_recording_visible(controller,
         app.snapshot=c.snapshot();app._render(app.snapshot)
         assert 'Need more result evidence' in app.pending_label.cget('text')
         assert 'Need more result evidence' in app.execution_label.cget('text') and app.execution_label.winfo_manager()=='pack'
+        # The screen picture is part of 「詳しい操作」 and is drawn only when it is open.
+        assert not app.preview.find_all()
+        app._set_details(True,save=False);app._render(app.snapshot)
         text=' '.join(app.preview.itemcget(i,'text') for i in app.preview.find_all() if app.preview.type(i)=='text')
         assert '記録は保存済み' in text and '観察をオン' not in text
     finally:

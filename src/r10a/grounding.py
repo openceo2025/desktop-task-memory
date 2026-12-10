@@ -6,8 +6,8 @@ Ambiguous targets return no point so the caller can ask instead of misclicking.
 from __future__ import annotations
 
 import asyncio
-import io
 import hashlib
+import io
 from collections import OrderedDict
 import math
 import threading
@@ -56,6 +56,13 @@ def _overlap(first, second) -> float:
     return intersection / max(1, smaller)
 
 
+def _ignore_result_of_abandoned_read(loop, context):
+    """A read given up on is cancelled, yet WinRT still delivers its result to
+    the cancelled future. asyncio reports that as an error; it is not one."""
+    if not isinstance(context.get("exception"), asyncio.InvalidStateError):
+        loop.default_exception_handler(context)
+
+
 class WindowsOCR:
     """WinRT OCR on one persistent event loop; Japanese collections use indexing."""
     def __init__(self, language: str = "ja") -> None:
@@ -65,16 +72,42 @@ class WindowsOCR:
         self._engine = None
         self._lock = threading.Lock()
         self._cache = OrderedDict()
+        self._direct = True
 
-    async def _read(self, image) -> list[VisualMatch]:
-        from winsdk.windows.globalization import Language
+    def spawn(self) -> "WindowsOCR":
+        """An independent reader of the same language, so several screens can be
+        read at once. One reader reads one screen at a time."""
+        return type(self)(self.language)
+
+    def close(self) -> None:
+        with self._lock:
+            loop, thread, self._loop, self._thread, self._engine = self._loop, self._thread, None, None, None
+        if loop is not None:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(5)
+            if not thread.is_alive():
+                loop.close()
+
+    @staticmethod
+    def _pixels(image):
+        """The bitmap the recognizer has always been given, made from the pixels.
+
+        Until 2026-12-09 every screen was encoded as a PNG for Windows to
+        decode again, a quarter of every read. Windows' decoder made BGRA8
+        with straight alpha of 255 at 96 dpi; this is that bitmap, byte for byte.
+        """
+        from winsdk.windows.graphics.imaging import BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap
+        from winsdk.windows.storage.streams import DataWriter
+        writer = DataWriter()
+        writer.write_bytes(image.convert("RGBA").tobytes("raw", "BGRA"))
+        return SoftwareBitmap.create_copy_from_buffer(writer.detach_buffer(), BitmapPixelFormat.BGRA8,
+                                                      image.width, image.height, BitmapAlphaMode.STRAIGHT)
+
+    @staticmethod
+    async def _decoded(image):
+        """The same bitmap by way of a PNG, for a Windows that refuses the direct way."""
         from winsdk.windows.graphics.imaging import BitmapDecoder
-        from winsdk.windows.media.ocr import OcrEngine
         from winsdk.windows.storage.streams import DataWriter, InMemoryRandomAccessStream
-        if self._engine is None:
-            self._engine = OcrEngine.try_create_from_language(Language(self.language))
-            if self._engine is None:
-                raise RuntimeError(f"Windows OCR language unavailable: {self.language}")
         buffer = io.BytesIO()
         image.convert("RGB").save(buffer, "PNG")
         stream = InMemoryRandomAccessStream()
@@ -83,14 +116,37 @@ class WindowsOCR:
         await writer.store_async()
         stream.seek(0)
         decoder = await BitmapDecoder.create_async(stream)
-        bitmap = await decoder.get_software_bitmap_async()
-        found = await self._engine.recognize_async(bitmap)
+        return await decoder.get_software_bitmap_async()
+
+    async def _read(self, image) -> list[VisualMatch]:
+        from winsdk.windows.globalization import Language
+        from winsdk.windows.media.ocr import OcrEngine
+        if self._engine is None:
+            self._engine = OcrEngine.try_create_from_language(Language(self.language))
+            if self._engine is None:
+                raise RuntimeError(f"Windows OCR language unavailable: {self.language}")
+        bitmap = None
+        if self._direct:
+            try:
+                bitmap = self._pixels(image)
+            except Exception:
+                self._direct = False
+        if bitmap is None:
+            bitmap = await self._decoded(image)
+        return self._matches(await self._engine.recognize_async(bitmap))
+
+    @staticmethod
+    def _matches(found) -> list[VisualMatch]:
+        # Each attribute of a Windows object is a call into Windows made while
+        # holding Python's lock, thousands for a full screen: ask for each
+        # collection once, so that readers on other threads wait less.
         matches = []
-        for index in range(found.lines.size):
-            line = found.lines.get_at(index)
+        lines = found.lines
+        for index in range(lines.size):
+            found_words = lines.get_at(index).words
             words = []
-            for word_index in range(line.words.size):
-                word = line.words.get_at(word_index)
+            for word_index in range(found_words.size):
+                word = found_words.get_at(word_index)
                 rect = word.bounding_rect
                 box = (round(rect.x), round(rect.y), round(rect.x + rect.width), round(rect.y + rect.height))
                 words.append(VisualMatch(box, 1.0, "windows_ocr", word.text))
@@ -110,7 +166,7 @@ class WindowsOCR:
                     matches.append(VisualMatch(box, 1.0, "windows_ocr", "".join(w.text for w in run)))
         return matches
 
-    def read(self, image) -> list[VisualMatch]:
+    def read(self, image, *, timeout=15) -> list[VisualMatch]:
         # Cache pixels, never paths or window identities. A changed field or
         # one-pixel status change must obtain its own OCR result.
         frame=image.convert('RGB')
@@ -121,9 +177,15 @@ class WindowsOCR:
                 return list(self._cache[key])
             if self._loop is None:
                 self._loop = asyncio.new_event_loop()
+                self._loop.set_exception_handler(_ignore_result_of_abandoned_read)
                 self._thread = threading.Thread(target=self._loop.run_forever, daemon=True, name="r10a-ocr")
                 self._thread.start()
-            result=asyncio.run_coroutine_threadsafe(self._read(frame), self._loop).result(timeout=15)
+            future=asyncio.run_coroutine_threadsafe(self._read(frame), self._loop)
+            try:
+                result=future.result(timeout=timeout)
+            except TimeoutError:
+                future.cancel()
+                raise
             self._cache[key]=tuple(result)
             if len(self._cache)>64:self._cache.popitem(last=False)
             return list(result)
@@ -142,8 +204,9 @@ class Grounder:
         """Pixel proposals only; callers must explicitly resolve ambiguity."""
         return tuple(self._templates(image,template))
 
-    def locate(self, image, template=None, text: str = "", expected: tuple[int, int] | None = None, ignore_rects=None) -> GroundingResult:
-        matches = self._templates(image, template, ignore_rects) if template is not None else []
+    def locate(self, image, template=None, text: str = "", expected: tuple[int, int] | None = None,
+               ignore_rects=None, *, cancel=lambda:None) -> GroundingResult:
+        matches = self._templates(image, template, ignore_rects,cancel=cancel) if template is not None else []
         result = self._choose(matches, expected)
         if result.ok:
             return result
@@ -162,12 +225,14 @@ class Grounder:
                 ocr_result = self._choose(self._deduplicate(text_matches), expected)
                 if ocr_result.ok or not matches:
                     return ocr_result
+            except InterruptedError:
+                raise
             except Exception as exc:
                 return GroundingResult(None, None, result.confidence, result.method, result.alternatives,
                                        f"{result.reason}; OCR unavailable: {exc}")
         return result
 
-    def _templates(self, image, template, ignore_rects=None) -> list[VisualMatch]:
+    def _templates(self, image, template, ignore_rects=None, *, cancel=lambda:None) -> list[VisualMatch]:
         import cv2
         import numpy as np
         from PIL import Image
@@ -193,6 +258,7 @@ class Grounder:
             return []
         matches = []
         for scale in self.scales:
+            cancel()
             width, height = round(template.width * scale), round(template.height * scale)
             if min(width, height) < 3 or width > image.width or height > image.height:
                 continue

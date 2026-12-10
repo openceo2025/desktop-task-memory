@@ -12,16 +12,18 @@ def schema(properties=None,required=()):
 STRING={'type':'string'}
 LIMIT={'type':'integer','minimum':1,'maximum':8,'default':5}
 TOOLS=[
-    ('r10_knowledge_status','Read R10 knowledge/model identities and revision. Does not start RPA or UI.',schema()),
+    ('r10_knowledge_status','Read the published revision, model identities and the latest raw recording date for timeline access.',schema()),
     ('r10_search_memory','Retrieve relevant recorded nodes and procedures using the fixed local 768-dimensional index. '
-     'Similarity is a candidate hint, not proof. Then fetch a procedure/node and only needed evidence.',
+     'For work just recorded, use mode=recent to match visible words in the latest 256 saved observations even before '
+     'indexing or organisation. recent_recording.timeline supplies the date for reading the demonstration when its '
+     'controls have no words. Similarity is a candidate hint, not proof. Fetch only needed evidence.',
      schema({'query':{'type':'string','minLength':1,'maxLength':4000},'limit':LIMIT,
-             'mode':{'type':'string','enum':['semantic','keyword'],'default':'semantic'}},['query'])),
+             'mode':{'type':'string','enum':['semantic','keyword','recent'],'default':'semantic'}},['query'])),
     ('r10_get_procedure','Read one published recorded path, edges, variables and completion evidence. '
-     'Entry 0 is the longest recorded entry; page with next_offset. No PC action is performed.',
+     'Page recorded steps with next_offset. Set archive_offset to list earlier witnessed routes for a nightly representative.',
      schema({'procedure_id':STRING,'entry_index':{'type':'integer','minimum':0,'default':0},
              'offset':{'type':'integer','minimum':0,'default':0},'limit':{'type':'integer','minimum':1,'maximum':30,'default':12},
-             'revision':STRING},['procedure_id'])),
+             'archive_offset':{'type':'integer','minimum':0},'revision':STRING},['procedure_id'])),
     ('r10_get_node','Read one recorded operation and its actual incoming/outgoing graph edges. Coordinates are historical.',
      schema({'node_id':STRING,'observation_id':STRING,'revision':STRING},['node_id'])),
     ('r10_get_evidence','Fetch one historical image as image content. Prefer target crop, request before/after only as needed. '

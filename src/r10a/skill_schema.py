@@ -121,7 +121,8 @@ def validate_abstractions(document):
             raise ValueError('Physical input has unknown evidence')
         if field.get('replay_method') != 'observed_physical_sequence':
             raise ValueError('Physical input method must remain physical')
-        if field.get('schema')=='field-role-bindings-v1':
+        # Every role-bound field version is checked, not only the first one.
+        if str(field.get('schema','')).startswith('field-role-bindings-'):
             from .field_roles import typed_value
             if (not field.get('role') or field.get('value_type') not in ('string','time','date','number')
                     or typed_value(field.get('value'),field['value_type']) is None

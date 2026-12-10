@@ -13,6 +13,42 @@ spec=importlib.util.spec_from_file_location('company_diagnostics',Path(__file__)
 diag=importlib.util.module_from_spec(spec);spec.loader.exec_module(diag)
 
 
+def test_nightly_share_only_contains_allowlisted_counts(tmp_path):
+    receipt={'id':'PRIVATE_ID','state':'complete','phase':'done','reason':'PRIVATE_ERROR',
+             'publication':['PRIVATE_REVISION',2],'elapsed_seconds':42,
+             'phase_seconds':{'build':40,'PRIVATE_TIMING':9},
+             'progress':{'screens_total':9,'screens_read':7,'screens_unreadable':1,'embeddings_made':3,
+                         'speech_model':'unavailable',
+                         'PRIVATE_STEP':'PRIVATE_WORDS'},
+             'capacity_profile':'PRIVATE_PROFILE','capacity':{
+                 'workload':{'graph_observations':12,'PRIVATE_SOURCE':'PRIVATE_WORDS'},
+                 'forecast':{'state':'estimated','estimated_total_seconds':44,'PRIVATE_ANSWER':103},
+                 'measured':{'build':{'ocr':{'calls':8,'seconds':30,'PRIVATE_TIMING':9},'PRIVATE_SUBTASK':{}},
+                             'PRIVATE_PHASE':{'ocr':{'calls':7}}}},
+             'verification':{'coverage':{'observations':12,'active_occurrences':10,
+                 'dormant_observations':2,'PRIVATE_FIELD':'PRIVATE_TEXT'},'route_views':4,
+                 'procedures_described_by_screen':2,'procedures_without_search_text':1,'PRIVATE_COUNT':5}}
+    with sqlite3.connect(tmp_path/'knowledge.sqlite3') as db:
+        db.execute('CREATE TABLE knowledge_active(singleton,revision_id)')
+        db.execute("INSERT INTO knowledge_active VALUES(1,'PRIVATE_REVISION')")
+        db.execute('CREATE TABLE knowledge_switches(id INTEGER PRIMARY KEY)')
+        db.execute('INSERT INTO knowledge_switches VALUES(2)')
+        db.execute('CREATE TABLE nightly_runs(receipt)')
+        db.execute('INSERT INTO nightly_runs VALUES(?)',(json.dumps(receipt),))
+    exported=diag.audit_nightly(tmp_path)
+    assert exported['runs'][0]['is_current_publication']
+    assert exported['runs'][0]['phase_seconds']=={'build':40}
+    # How far a night came and whether its model for speech was there (company night of 2026-12-08).
+    assert exported['runs'][0]['progress']=={'screens_total':9,'screens_read':7,'screens_unreadable':1,'embeddings_made':3}
+    assert exported['runs'][0]['speech_model']=='unavailable'
+    assert exported['runs'][0]['coverage']['dormant_observations']==2
+    # Procedures whose own words were withheld as password- or code-like (company night of 2026-12-10).
+    assert exported['runs'][0]['work']=={'route_views':4,'procedures_described_by_screen':2,'procedures_without_search_text':1}
+    assert exported['runs'][0]['capacity']=={'workload':{'graph_observations':12},
+        'forecast':{'state':'estimated','estimated_total_seconds':44},'measured':{'build':{'ocr':{'calls':8,'seconds':30}}}}
+    assert 'PRIVATE_' not in json.dumps(exported)
+
+
 @pytest.fixture
 def data(tmp_path):
     root=tmp_path/'PRIVATE_USERNAME';root.mkdir();assets=root/'memory.assets';assets.mkdir()
@@ -179,6 +215,16 @@ def test_share_zip_only_contains_aggregates(data,tmp_path,capsys):
     with pytest.raises(ValueError,match='data'):diag.main(['--data',str(data),'--output',str(data/'report')])
 
 
+def test_interrupted_checkpoint_only_exports_measured_known_phases():
+    session={'state':'interrupted','organization_checkpoint':{'stage':'source',
+             'seconds':{'waiting':.15,'source':2.3354,'PRIVATE_NAME':7,'index':'PRIVATE_VALUE','retention':-1}}}
+    result=diag.session_summary(session)
+    assert result['organization_checkpoint']=={'last_stage':'source','measured_seconds':{'waiting':.15,'source':2.335}}
+    assert 'organization_seconds' not in result
+    session['organization_checkpoint']['stage']='PRIVATE_NAME'
+    assert 'PRIVATE' not in json.dumps(diag.session_summary(session))
+
+
 def test_external_recorded_paths_are_never_opened_or_counted(data,tmp_path):
     private=tmp_path/'external.png';private.write_bytes(b'PRIVATE_EXTERNAL')
     db=sqlite3.connect(data/'memory.sqlite3')
@@ -317,3 +363,39 @@ def test_v4_reports_before_after_sources_capture_and_speech_without_content(data
     health=result['memory']['recording_health_snapshots'][-1]
     assert health['process_cpu_percent']==4.2 and health['pipeline']['before_sources']=={'preinput':1}
     assert health['hook']['capture']=={'captures':5,'median_ms':16.5,'p95_ms':30.,'paused':False}
+
+
+def test_input_helper_endings_restarts_and_reinstalls_are_exported_as_counts_and_codes_only(data):
+    session=json.loads((data/'recording-session.json').read_text(encoding='utf-8'))
+    session['input_down_seconds']=12.3
+    (data/'recording-session.json').write_text(json.dumps(session),encoding='utf-8')
+    events=[('recording_error',{'reason':'input_helper_ended','count':2,'exit_code':3221225477,'mode':'process','error':'PRIVATE_TEXT'}),
+            ('recording_error',{'reason':'input_helper_ended','count':1,'exit_code':1,'error':'PRIVATE_TEXT'}),
+            ('recording_error',{'reason':'input_helper_ended','count':'PRIVATE','exit_code':None,'error':'PRIVATE_TEXT'}),
+            ('recording_error',{'reason':'input_hook_restart_failed','error':'入力フックを再開できません: [WinError 5] PRIVATE_TEXT'}),
+            ('recording_health',{'hook':{'ready':False,'alive':False,'receiving':False,'mode':'thread','restarts':5,'restart_failures':2,
+                'helper_endings':6,'helper_exit_codes':[1,3221225477,None,'PRIVATE',-1073741819],'down_for':4.2,'down_seconds':30.5,
+                'hook_reinstalls':7,'hook_reinstall_failures':1,'hook_reinstall_causes':{'same_desktop':3,'other_desktop':4,'PRIVATE':9},
+                'fallback_reason':'PRIVATE_REASON','error':'入力フックを再開できません: PRIVATE_TEXT','helper_pid':4242}})]
+    db=sqlite3.connect(data/'memory.sqlite3')
+    for i,(kind,p) in enumerate(events):
+        db.execute('INSERT INTO events VALUES(?,?,?,?)',('hook-%d'%i,kind,json.dumps(p),'2026-10-19T03:00:00Z'))
+    db.commit();db.close()
+    result=diag.diagnose(data)
+    text=json.dumps(result,ensure_ascii=False)+diag.render(result)
+    assert 'PRIVATE' not in text and '4242' not in text
+    for scope in ('latest_session_event_scope','all_event_scope'):
+        found=result['memory'][scope]
+        assert found['diagnostic_reasons']['recording_error / input_helper_ended']==3
+        assert found['diagnostic_reasons']['recording_error / input_hook_restart_failed']==1
+        assert found['input_helper_endings']==4                  # 2 + 1 + 1: a count that is not a number is one ending
+        assert found['input_helper_exit_codes']=={'0xc0000005':1,'1':1,'not_recorded':1}
+        assert found['numeric_os_error_codes']=={'winerror_5':1}
+    assert result['memory']['latest_recording_session']['input_down_seconds']==12.3
+    assert result['memory']['recording_health_snapshots'][-1]['hook']=={
+        'ready':False,'alive':False,'receiving':False,'mode':'thread','fallback':True,'restarts':5,'restart_failures':2,
+        'helper_endings':6,'helper_exit_codes':['1','0xc0000005','not_recorded','not_recorded','0xc0000005'],
+        'down_for':4.2,'down_seconds':30.5,'hook_reinstalls':7,'hook_reinstall_failures':1,
+        'hook_reinstall_causes':{'same_desktop':3,'other_desktop':4},
+        'error_category':'other_error','error_kind':'restart_failed'}
+    assert '入力の受け口が終了した回数と終了コード' in diag.render(result)

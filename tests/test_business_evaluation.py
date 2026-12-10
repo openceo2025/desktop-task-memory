@@ -390,6 +390,43 @@ def test_physical_tab_input_bindings_are_measured_through_the_normal_executor(fo
             assert report['metrics']['resume_duplicate_inputs']==0
             assert all(report['dimension_coverage'].values())
         finally:runtime.close()
+
+        from r10a.embedding import MODEL_ID
+        from r10a.knowledge_mcp import KnowledgeMCP
+        from r10a.knowledge_reader import KnowledgeReader
+        from r10a.nightly_memory import publish_verification_copy
+        from tools.audit_nightly import check_witness
+
+        class NightlyFixtureEmbedding(FixtureEmbedding):
+            model_id = MODEL_ID
+
+        embedder = NightlyFixtureEmbedding()
+        night = publish_verification_copy(knowledge,f.store.path,embedder=embedder,ocr=f.passive.ocr,
+                    extract_tasks=lambda passive,learner,budget:learner.tasks(passive.records))
+        assert night['state']=='complete',night
+        revision = night['publication'][0]
+        route = [o.id for _,o in records]
+        procedure, = [p for p in knowledge.read_revision()['procedures']
+                      if any(e['source_observation_ids']==route for e in p['entries'])]
+        entry = next(i for i,e in enumerate(sorted(procedure['entries'],key=lambda e:-len(e['source_observation_ids'])))
+                     if e['source_observation_ids']==route)
+        mcp = KnowledgeMCP(KnowledgeReader(tmp_path,embedder))
+
+        def call(name, **args):
+            return mcp.call(name,args)['structuredContent']
+
+        def expected_field(role, index):
+            obs = records[index][1]
+            image = Path(obs.raw_event['outcomes'][-1]['screenshot_path'])
+            return {'role':role,'value_type':'time','commit_observation_id':obs.id,
+                    'value_evidence_sha256':hashlib.sha256(image.read_bytes()).hexdigest()}
+
+        acceptance = {'expected_steps':route,'result_sha256':expected_field('end_time',-1)['value_evidence_sha256'],
+                      'bindings':[expected_field('start_time',6),expected_field('end_time',-1)]}
+        row = {'procedure_id':procedure['id'],'recommended_entry_index':entry}
+        assert check_witness(call,row,revision,acceptance)==(True,True,True)
+        acceptance['bindings'][0]['role'] = 'end_time'
+        assert check_witness(call,row,revision,acceptance)==(True,False,True)
     finally:knowledge.close()
 
 

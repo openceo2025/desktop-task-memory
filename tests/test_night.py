@@ -83,11 +83,11 @@ def test_night_due_uses_configured_japan_hour_and_idle_threshold(controller, mon
     assert not controller.night_due(NIGHT)
 
 
-class OneNightSignal:
-    def __init__(self, during_trial=lambda: None):
+class NightSignal:
+    def __init__(self, polls):
         self.closed = False
         self.polls = 0
-        self.during_trial = during_trial
+        self.max_polls = polls
 
     def is_set(self):
         return self.closed
@@ -96,35 +96,149 @@ class OneNightSignal:
         self.closed = True
 
     def wait(self, seconds):
-        if seconds == 20:
-            self.polls += 1
-            if self.polls > 1:
-                self.closed = True
-        else:
-            self.during_trial()
+        assert seconds == 20
+        self.polls += 1
+        if self.polls > self.max_polls:
+            self.closed = True
         return self.closed
 
 
-def fake_night(monkeypatch, controller, during_trial=lambda: None):
-    monkeypatch.setattr('r10a.controller.datetime', SimpleNamespace(now=lambda tz: NIGHT))
-    monkeypatch.setattr('r10a.controller.time.monotonic', lambda: 2000.)
+def fake_night(monkeypatch, controller, *, polls=1, start=NIGHT):
+    signal = NightSignal(polls)
+    def elapsed():
+        return max(0, signal.polls - 1) * 20
+    monkeypatch.setattr('r10a.controller.datetime', SimpleNamespace(now=lambda tz: start + timedelta(seconds=elapsed())))
+    monkeypatch.setattr('r10a.controller.time.monotonic', lambda: 2000. + elapsed())
+    monkeypatch.setattr(controller, 'explanation_learning_due', lambda: False)
     controller.last_activity = 1000.
-    monkeypatch.setattr(controller, 'done', OneNightSignal(during_trial))
+    monkeypatch.setattr(controller, 'done', signal)
+    return signal
 
 
-def test_night_pass_never_operates_pc_even_with_legacy_opt_in_and_persists_day(controller, monkeypatch):
-    ordinary = add_node(controller)
-    opted = add_node(controller, opted_in=True)
+def test_night_pass_never_operates_pc_even_with_legacy_opt_in_and_reports_pending_index(controller, monkeypatch):
+    add_node(controller)
+    add_node(controller, opted_in=True)
     fake_night(monkeypatch, controller)
-    called = []
-    monkeypatch.setattr(controller, 'dream', lambda: called.append('maintenance'))
-    monkeypatch.setattr(controller, 'rehearse', lambda node_id, goal: called.append(node_id) or {'state': 'started'})
+    monkeypatch.setattr(controller, 'rehearse', lambda *args: pytest.fail('An offline pass initiated a trial'))
     controller._night_loop()
-    assert called == ['maintenance']
-    assert ordinary.id not in called
+    events = controller.store.list_events(kind='dream')
+    assert len(events) == 1 and events[0]['payload']['pending_index_observations'] == 2
+    assert 'last_dream_date' not in controller.preferences
+    assert controller.driver.actions == []
+
+
+def test_completed_night_records_day_after_published_revision(controller, monkeypatch):
+    fake_night(monkeypatch, controller, polls=40)
+    controller._night_loop()
     saved = json.loads(controller.preferences_path.read_text(encoding='utf-8'))
     assert saved['last_dream_date'] == NIGHT.date().isoformat()
-    assert controller.driver.actions == []
+    events = controller.store.list_events(kind='dream')
+    assert len(events) == 1
+    assert events[0]['payload']['knowledge']['revision_id'] == controller.knowledge.active_revision()
+
+
+def test_preview_button_and_night_loop_share_one_durable_run(controller, monkeypatch):
+    controller.nightly_preview = True
+    controller.recording = False
+    controller.recording_session.update(state='saved', id='saved')
+    fake_night(monkeypatch, controller)
+
+    manual = controller.organize_recording()
+    assert manual['state'] == 'prepared'
+    controller._night_loop()
+    with controller.knowledge.lock:
+        rows = controller.knowledge.db.execute('SELECT id,window FROM nightly_runs').fetchall()
+    assert rows == [(manual['id'], NIGHT.date().isoformat())]
+    assert controller.knowledge.active_revision() is None
+    assert 'last_dream_date' not in controller.preferences
+    assert controller.recording_session['state'] == 'saved'
+
+
+def test_opt_in_scheduler_publishes_verified_revision_and_can_read_old_head(controller,monkeypatch):
+    from r10a.knowledge_reader import KnowledgeReader
+
+    old = controller.dream()['knowledge']['revision_id']
+    controller.nightly_publish = True
+    controller.recording = False
+    monkeypatch.setattr(controller,'dream',lambda:pytest.fail('legacy organizer ran'))
+    fake_night(monkeypatch,controller,polls=40)
+    controller._night_loop()
+    active = controller.knowledge.active_revision()
+    reader = KnowledgeReader(controller.data_dir)
+    assert active!=old
+    assert reader.status()['nightly_publication']['dimension']==768
+    with controller.knowledge.lock:
+        row = controller.knowledge.db.execute('SELECT receipt FROM nightly_runs').fetchone()
+    receipt = json.loads(row[0])
+    assert receipt['state']=='complete' and receipt['publication'][0]==active
+    assert set(receipt['phase_seconds']) >= {'capture','build','verify','publish'}
+    controller.knowledge.rollback(old)
+    assert reader.status()['knowledge_revision']==old
+    assert 'nightly_publication' not in reader.status()
+
+
+def test_unfinished_or_mixed_revision_dream_cannot_finish_night(controller):
+    report = controller.dream()
+    assert controller._night_pass_complete(report)
+    knowledge = report['knowledge']
+    business = report['business']
+    incomplete = [
+        {'knowledge': {**knowledge, 'holdout': {'complete': False, 'deferred': 2}}},
+        {'retrospective': {'state': 'deferred', 'groups': []}},
+        {'retrospective': {'state': 'complete', 'groups': [{'state': 'candidate'}]}},
+        {'business': {**business, 'knowledge_revision': 'older'}},
+        {'business': {**business, 'tasks': 2, 'semantic_indexed': 1}},
+        {'business': {**business, 'diagnostics': ['missing proof']}},
+        {'knowledge': {**knowledge, 'counts': {'abstractions': 1}}},
+    ]
+    controller.knowledge.learning_state('concept_index', {'state': 'ready', 'revision_id': 'older'})
+    for change in incomplete:
+        assert not controller._night_pass_complete({**report, **change}), change
+
+
+@pytest.mark.parametrize('failure', [None, {'state':'skipped'}, {'state':'cancelled'}, RuntimeError('worker failed')])
+def test_night_retries_incomplete_pass_only_after_backoff(controller, monkeypatch, failure):
+    signal = fake_night(monkeypatch, controller, polls=41)
+    dream = controller.dream
+    polls = []
+    def attempt():
+        polls.append(signal.polls)
+        assert 'last_dream_date' not in controller.preferences
+        if len(polls) > 1:
+            return dream()
+        if isinstance(failure, Exception):
+            raise failure
+        return failure
+    monkeypatch.setattr(controller, 'dream', attempt)
+    controller._night_loop()
+    assert polls == [1, 31]
+    assert controller.preferences['last_dream_date'] == NIGHT.date().isoformat()
+
+
+def test_retry_stays_in_existing_night_window(controller, monkeypatch):
+    signal = fake_night(monkeypatch, controller, polls=32, start=NIGHT.replace(minute=58))
+    calls = []
+    monkeypatch.setattr(controller, 'dream', lambda: calls.append(signal.polls))
+    controller._night_loop()
+    assert calls == [1]
+    assert 'last_dream_date' not in controller.preferences
+
+
+@pytest.mark.parametrize('state,pending,id_matches,expect_day', [
+    ('complete',False,True,True), ('complete',True,True,False), ('deferred',False,True,False),
+    ('interrupted',True,True,False), ('complete',False,False,False),
+])
+def test_nightly_saved_recording_requires_its_finished_receipt(controller, monkeypatch, state, pending, id_matches, expect_day):
+    report = controller.dream()
+    fake_night(monkeypatch, controller)
+    controller.recording = False
+    controller.recording_session.update(state='saved', id='saved-session')
+    def organize(*, saved_session_id):
+        assert saved_session_id == 'saved-session'
+        return {'id':saved_session_id if id_matches else 'other', 'state':state, 'pending':pending, 'report':report}
+    monkeypatch.setattr(controller, 'organize_recording', organize)
+    controller._night_loop()
+    assert (controller.preferences.get('last_dream_date') == NIGHT.date().isoformat()) == expect_day
 
 
 def test_off_during_night_prevents_all_remaining_trials(controller, monkeypatch):

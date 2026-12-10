@@ -30,6 +30,7 @@ PRIMITIVES = {'click_left','click_right','double_click','move','drag','scroll','
               'key_down','key_up','mouse_down','mouse_up','type_text','wait'}
 REASONS = {'before_frame_missing_or_stale','target_outside_capture','capture_failed',
            'input_processing_failed','hook_start_failed','hook_callback_failed',
+           'input_helper_ended','input_hook_restart_failed',
            'boundary_result_image_missing','final_result_image_missing',
            'final_result_capture_failed','execution_recording_failed'}
 EVENTS = {'recording_gap','recording_error','recording_boundary','recording_health',
@@ -47,6 +48,23 @@ WITHHELD = {'credential_word','password_like','long_token','url_credentials','ca
 BUCKETS = {'memory.assets','passive.assets','voice','audio','embedding','knowledge-service'}
 STATES = {'recording','waiting','organizing','complete','deferred','failed','interrupted',
           'empty','saved','stopped','linked','ready','unavailable','checking','off'}
+REINSTALL_CAUSES = {'unknown','same_desktop','elevated_window','other_desktop'}
+HOOK_MODES = {'process','thread'}
+
+
+def exit_code_label(value):
+    """How an input helper process ended: a number as Windows shows it, never text."""
+    if type(value) is not int: return 'not_recorded'
+    return hex(value & 0xFFFFFFFF) if value<0 or value>255 else str(value)
+
+
+def hook_error_kind(value):
+    """Which of R10's own fixed messages the input hook's error is; its text is not exported."""
+    text=str(value)
+    for label,start in (('helper_ended','入力フックの補助プロセスが終了'),('restart_failed','入力フックを再開できません'),
+                        ('helper_reported','input helper:'),('start_timed_out','入力フックの開始がタイムアウト')):
+        if text.startswith(start): return label
+    return 'other'
 
 
 def linked(path):
@@ -453,6 +471,7 @@ def clipboard_summary(events):
 def scope_summary(events):
     kinds = Counter(); reasons = Counter(); failed_actions = Counter(); errors = Counter(); ages = defaultdict(list)
     missing_ids = set(); boundary_ids = set(); timeline = defaultdict(Counter); codes=Counter()
+    helper_endings = 0; helper_exits = Counter()
     first = next((stamp(row['created_at']) for row in events if stamp(row['created_at']) is not None), None)
     for row in events:
         kind = safe(row['kind'], EVENTS); kinds[kind] += 1
@@ -465,6 +484,10 @@ def scope_summary(events):
                 errors[error_bucket(p['error'])] += 1
                 for family,code in re.findall(r'(?i)\b(winerror|errno)\s+(\d{1,5})\b',str(p['error'])):
                     codes[family.lower()+'_'+str(int(code))]+=1
+            if reason=='input_helper_ended':
+                # Each event stands for one or more endings seen in one look; the code is of the last.
+                count=p.get('count') if type(p.get('count')) is int and 0<p['count']<100000 else 1
+                helper_endings+=count; helper_exits[exit_code_label(p.get('exit_code'))]+=1
             if reason in ('before_frame_missing_or_stale','target_outside_capture'):
                 primitive = safe(p.get('primitive'), PRIMITIVES); failed_actions[primitive] += 1
                 a,b=number(p.get('at')),number(p.get('last_frame_at'))
@@ -480,13 +503,15 @@ def scope_summary(events):
             'unique_result_gap_observation_ids': len(missing_ids),
             'unique_boundary_result_gap_observation_ids': len(boundary_ids),
             'error_categories': dict(errors),'numeric_os_error_codes':dict(codes),
+            'input_helper_endings':helper_endings,'input_helper_exit_codes':dict(helper_exits),
             'five_minute_buckets_from_first_event': {str(k):dict(v) for k,v in sorted(timeline.items())}}
 
 
 def session_summary(session):
     result = {'state': safe(session.get('state'), STATES)}
     for key in ('recording_errors','target_observations','pending_index_observations','pending_explanations',
-                'pending_knowledge_observations','missing_result_images','execution_observations'):
+                'pending_knowledge_observations','missing_result_images','execution_observations',
+                'input_down_seconds'):
         if number(session.get(key)) is not None: result[key] = session[key]
     result['saved_observation_ids_count'] = len(session.get('observation_ids',[])) if isinstance(session.get('observation_ids'),list) else 0
     start,end = stamp(session.get('started_at')),stamp(session.get('ended_at'))
@@ -499,6 +524,15 @@ def session_summary(session):
         measured = {key:round(timings[key],3) for key in allowed
                     if number(timings.get(key)) is not None and timings[key]>=0}
         if measured:result['organization_seconds']=measured
+    checkpoint=session.get('organization_checkpoint')
+    if isinstance(checkpoint,dict):
+        stages={'waiting','explanations','source','consolidation','index','retention','image_audit'}
+        stage=safe(checkpoint.get('stage'),stages)
+        seconds=checkpoint.get('seconds')
+        if isinstance(seconds,dict):
+            measured={key:round(value,3) for key,value in seconds.items()
+                      if key in stages and number(value) is not None and value>=0}
+            result['organization_checkpoint']={'last_stage':stage,'measured_seconds':measured}
     return result
 
 
@@ -573,14 +607,25 @@ def audit_memory(root, files, task=None, database_path=None):
             if number(p.get('process_cpu_percent')) is not None:item['process_cpu_percent']=p['process_cpu_percent']
             hook=p.get('hook',{})
             item['hook']={k:hook[k] for k in ('received','physical','injected','delivered','preinput_frames','preinput_lost',
-                                              'hook_reinstalls','restarts') if number(hook.get(k)) is not None}
-            item['hook'].update({k:hook[k] for k in ('ready','alive') if type(hook.get(k)) is bool})
+                                              'hook_reinstalls','hook_reinstall_failures','restarts','restart_failures',
+                                              'helper_endings','down_for','down_seconds') if number(hook.get(k)) is not None}
+            item['hook'].update({k:hook[k] for k in ('ready','alive','receiving') if type(hook.get(k)) is bool})
+            if hook.get('mode') is not None:item['hook']['mode']=safe(hook['mode'],HOOK_MODES)
+            # Whether the in-process hook stood in for the helper; the reason is free text and stays here.
+            item['hook']['fallback']=bool(hook.get('fallback_reason'))
+            if isinstance(hook.get('helper_exit_codes'),list):
+                item['hook']['helper_exit_codes']=[exit_code_label(v) for v in hook['helper_exit_codes'][-8:]]
+            if isinstance(hook.get('hook_reinstall_causes'),dict):
+                item['hook']['hook_reinstall_causes']={k:v for k,v in hook['hook_reinstall_causes'].items()
+                                                       if k in REINSTALL_CAUSES and number(v) is not None}
             capture=hook.get('capture')
             if isinstance(capture,dict):
                 item['hook']['capture']={k:capture[k] for k in ('captures','median_ms','p95_ms','max_ms','over_budget','budget_ms',
                     'pauses','skipped_while_paused','failed','hook_timeout_ms') if number(capture.get(k)) is not None}
                 if type(capture.get('paused')) is bool:item['hook']['capture']['paused']=capture['paused']
-            if hook.get('error'):item['hook']['error_category']=error_bucket(hook['error'])
+            if hook.get('error'):
+                item['hook']['error_category']=error_bucket(hook['error'])
+                item['hook']['error_kind']=hook_error_kind(hook['error'])
             health.append(item)
         if row['kind']=='memory_teaching_finished':
             evidence=p.get('evidence',{});errors=p.get('errors',[])
@@ -628,6 +673,89 @@ def audit_semantic(root, database_path=None):
     return {'status':'ok','dimensions':rows,'representations':representations,'indexed_distinct_observations':observation_ids}
 
 
+def audit_nightly(root, *, expected_head=None):
+    """Only allowlisted scalars from the organization journal enter the share ZIP."""
+    source=root/'knowledge.sqlite3'
+    if not source.is_file():
+        return {'status':'missing'}
+
+    def measures(data,keys):
+        return {k:v for k in keys if (v:=number(data.get(k))) is not None and v>=0}
+
+    def capacity_fields(receipt):
+        capacity = receipt.get('capacity')
+        if not isinstance(capacity,dict):
+            return {}
+        estimate_keys = ('sample_count','remaining_budget_seconds','elapsed_at_forecast_seconds',
+                         'fixed_remaining_seconds','budget_after_fixed_seconds','graph_seconds_per_observation',
+                         'estimated_graph_seconds','graph_observation_capacity','estimated_remaining_seconds',
+                         'estimated_total_seconds','estimated_headroom_seconds','estimated_over_budget_seconds',
+                         'embedding_requests_pending')
+        stages = ('setup','ocr','embedding','slm')
+        estimate_keys += tuple(f'{stage}_{field}' for stage in stages if stage!='setup' for field in
+                               ('seconds_per_request','estimated_requests','estimated_seconds','request_capacity'))
+        measured = capacity.get('measured',{})
+        forecasts = {}
+        for name in ('forecast','verification_forecast'):
+            if forecast:=capacity.get(name):
+                forecasts[name] = {'state':safe(forecast.get('state'),{'collecting_samples',
+                    'collecting_changed_history_samples','collecting_inference_samples','estimated','estimated_extrapolated'}),
+                    **measures(forecast,estimate_keys)}
+        return {'capacity':{
+            'workload':measures(capacity.get('workload') or {},('graph_observations','changed_inputs','changed_images','explanation_groups')),
+            **forecasts,
+            'measured':{phase:{stage:measures(row[stage],('calls','seconds')) for stage in stages if stage in row}
+                        for phase in ('build','verify') if (row:=measured.get(phase))}}}
+
+    try:
+        with database_snapshot(source) as (snapshot,_), readonly(snapshot) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nightly_runs'").fetchone():
+                return {'status':'not_run'}
+            active=db.execute('SELECT revision_id FROM knowledge_active WHERE singleton=1').fetchone()
+            active=active[0] if active else None
+            switch=db.execute('SELECT COALESCE(MAX(id),0) FROM knowledge_switches').fetchone()[0]
+            page_size=db.execute('PRAGMA page_size').fetchone()[0]
+            reusable_bytes=page_size*db.execute('PRAGMA freelist_count').fetchone()[0]
+            runs=[]
+            for raw, in db.execute('SELECT receipt FROM nightly_runs ORDER BY rowid DESC LIMIT 8'):
+                row=json.loads(raw)
+                proof=row.get('verification',{})
+                published=row.get('publication')
+                runs.append({'state':safe(row.get('state'),{'running','waiting','complete','prepared','expired','stale','interrupted'}),
+                    'phase':safe(row.get('phase'),{'capture','build','verify','publish','done'}),
+                    'reason':safe(row.get('reason'),{'time_budget','database_busy','embedding_unavailable',
+                        'image_holdout_pending','phase_failed','cancelled','input_versions_or_head_changed',
+                        'source_changed_during_capture','completed_publication_is_no_longer_current',
+                        'explanations_model_unavailable','screen_reading_timed_out'}),
+                    'speech_model':safe(row.get('progress',{}).get('speech_model'),
+                                        {'gpu','external','cpu','unavailable'}),
+                    'is_current_publication':bool(active and published==[active,switch] and
+                                                  (expected_head is None or published==expected_head)),
+                    **measures(row,('elapsed_seconds','active_work_seconds')),
+                    **capacity_fields(row),
+                    'phase_seconds':measures(row.get('phase_seconds',{}),('capture','build','verify','publish')),
+                    'progress':measures(row.get('progress',{}),('captured','procedures','holdout_groundings','holdout_remaining',
+                        'explanation_groups_pending','explanation_reused_groups','explanation_relinked_groups',
+                        'explanation_reclassified_groups','collected_generations','screens_total','screens_read',
+                        'screens_unreadable',
+                        'indexed_screens','total_screens','embeddings_made')),
+                    'coverage':measures(proof.get('coverage',{}),('observations','active_occurrences','active_edges',
+                        'active_nodes','active_procedures','archived_routes','dormant_observations','dormant_auxiliary','excluded_observations')),
+                    'work':measures(proof,('route_views','concept_views','route_embeddings_created','image_reads',
+                        'procedures_described_by_screen','procedures_without_search_text',
+                        'asset_cache_hits','affected_observations','changed_assets','jobs_to_check','ocr_calls','rebuilt_procedures',
+                        'reused_sections','extracted_sections','reused_source_candidates','extracted_source_candidates'))})
+        layers={}
+        for key,base in (('knowledge','knowledge.sqlite3'),('nightly_index','nightly.semantic.sqlite3'),
+                         ('image_fingerprints','nightly-assets.sqlite3'),('visual_cache','nightly-passive.sqlite3'),
+                         ('retrospective','nightly-retrospective.sqlite3')):
+            layers[key]=sum(p.stat().st_size for suffix in ('','-wal','-shm')
+                           if (p:=root/(base+suffix)).is_file() and not linked(p))
+    except (SnapshotError,OSError,sqlite3.Error,ValueError,KeyError,TypeError,AttributeError):
+        return {'status':'unavailable'}
+    return {'status':'ok','runs':runs,'derived_bytes':layers,'knowledge_reusable_bytes':reusable_bytes}
+
+
 def diagnose(root, task=None):
     root=Path(root).resolve()
     if not root.is_dir(): raise ValueError('dataフォルダーが見つかりません。R10のdataを指定してください。')
@@ -646,6 +774,7 @@ def diagnose(root, task=None):
         if path.is_file() and not path.is_symlink():
             report['application_code_sha256'][name]=hashlib.sha256(path.read_bytes()).hexdigest()
     report['database_snapshots']={}
+    report['nightly_organization']=audit_nightly(root)
     for name in ('memory','semantic'):
         path=root/(name+'.sqlite3')
         if not path.is_file():
@@ -692,6 +821,7 @@ def render(report):
     lines+=['','記録dataの保存容量: '+str(round(report['storage']['total_bytes']/1024**3,3))+' GiB']
     for k,v in report['storage']['by_category'].items():lines.append(f"  {k}: {v['files']}ファイル / {v['bytes']/1024**2:.2f} MiB")
     lines+=['','WAV合計秒数: '+str(report['storage']['wav_seconds'].get('sum',0))]
+    lines.append('夜間整理の工程時間・全履歴の被覆・派生容量: '+json.dumps(report.get('nightly_organization',{}),ensure_ascii=False))
     memory=report.get('memory',{})
     for name in ('memory','semantic'):
         status=report.get(name,{})
@@ -704,6 +834,9 @@ def render(report):
             '通常記録の警告: '+json.dumps(memory.get('latest_recording_session',{}),ensure_ascii=False),
             '通常記録の原因別件数: '+json.dumps(memory.get('latest_session_event_scope',{}).get('diagnostic_reasons',{}),ensure_ascii=False),
             '通常記録の未保存操作（種類別）: '+json.dumps(memory.get('latest_session_event_scope',{}).get('known_dropped_gestures_by_primitive',{}),ensure_ascii=False),
+            '入力の受け口が終了した回数と終了コード（直近の記録 / 全期間。起動し直し・入れ直しの回数は下の健康記録の hook）: '
+            +json.dumps({name:{key:memory.get(scope,{}).get(key) for key in ('input_helper_endings','input_helper_exit_codes')}
+                         for name,scope in (('latest','latest_session_event_scope'),('all','all_event_scope'))},ensure_ascii=False),
             '直近実演: '+json.dumps(memory.get('recent_teachings',[]),ensure_ascii=False),
             'コピーした内容の記録（件数だけ。withheld=パスワードらしいため中身を残さなかった、'
             'unscreened_text=その判定より前の版で文字のまま残っている）: '

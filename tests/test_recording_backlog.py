@@ -192,6 +192,7 @@ def test_looks_do_not_copy_a_speech_preview_every_time(recorder,monkeypatch):
         if len(looks)>=8:service.done.set()
         return image
     service.driver=SimpleNamespace(capture=capture)
+    service.speech_wanted=lambda:True                          # previews are kept only while listening
     service._watch_loop()
     assert len(looks)==8 and len(service.frames)>=1
     assert len(copied)==1 and len(service.speech_frames)==1      # previews at most every 0.4 s
