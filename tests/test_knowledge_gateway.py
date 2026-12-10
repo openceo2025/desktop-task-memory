@@ -1,5 +1,6 @@
 """External knowledge boundary: isolated fixtures, never the user's memory."""
 import base64
+from datetime import datetime
 import hashlib
 import io
 import json
@@ -112,6 +113,80 @@ def test_unavailable_model_is_explicit_and_never_keyword_fallback(sample):
     with pytest.raises(ValueError,match='model identity'):reader.search('画面')
     with pytest.raises(FileNotFoundError):KnowledgeReader(root/'missing').status()
     assert not (root/'missing').exists()
+
+
+def test_codex_finds_new_raw_work_before_indexing_and_keeps_old_procedure(sample):
+    root,reader,doc=sample
+    old=doc['occurrences'][0]
+    with sqlite3.connect(root/'memory.sqlite3') as db:
+        for index in range(260):
+            node={**old['node'],'id':f'new-n{index}','label':'click_left {"target":[1,2]}',
+                  'metadata':{'target_text':'Timecard 日次処理' if index==259 else '過去の控え' if not index else ''}}
+            obs={**old['observation'],'id':f'new-o{index}','node_id':node['id'],'created_at':'2026-11-23T10:23:45Z'}
+            db.execute('INSERT INTO nodes VALUES(?,?,?,?,?)',(node['id'],node['primitive'],json.dumps(node),None,obs['created_at']))
+            db.execute('INSERT INTO observations VALUES(?,?,NULL)',(obs['id'],json.dumps(obs)))
+            db.execute('INSERT INTO node_observations VALUES(?,?)',(node['id'],obs['id']))
+    before=hashes(root)
+    mcp=KnowledgeMCP(reader)
+    def call(name,**args):
+        return mcp.call(name,args)['structuredContent']
+    indexed=call('r10_search_memory',query='日次処理')
+    assert indexed['retrieval']['dimension']==768 and indexed['procedures'][0]['procedure_id']=='p'
+    assert {c['node_id'] for c in indexed['candidates']}=={'n0','n1'}
+    access=indexed['recent_recording']
+    assert access==call('r10_knowledge_status')['recent_recording']
+    assert access['timeline']['tool']=='r10_get_timeline' and access['latest_saved_at']=='2026-11-23T10:23:45Z'
+    fresh=call('r10_search_memory',query='Timecardの勤怠を開いて',mode=access['search_mode'])
+    hit=fresh['candidates'][0]
+    assert (hit['node_id'],hit['observation_id'])==('new-n259','new-o259')
+    assert fresh['retrieval']['dimension'] is None and fresh['procedures']==[]
+    assert not call('r10_search_memory',query='過去の控え',mode='recent')['candidates']
+    assert call('r10_get_node',node_id=hit['node_id'],observation_id=hit['observation_id'])['node']['layer']=='raw'
+    assert call('r10_get_evidence',observation_id=hit['observation_id'],role='before')['historical']
+    assert call('r10_get_procedure',procedure_id='p',revision=indexed['knowledge_revision'])['steps'][0]['observation_id']=='o1'
+    assert hashes(root)==before
+
+    # New installation: no organised revision and no embedding service at all.
+    (root/'knowledge.sqlite3').unlink()
+    (root/'semantic.sqlite3').unlink()
+    def full_read(*args,**kwargs):raise AssertionError('This lookup should not decode all recorded history')
+    reader._snapshot=full_read
+    empty=call('r10_search_memory',query='Timecard')
+    assert empty['state']=='semantic_unavailable' and empty['candidates']==[] and empty['recent_recording']==access
+    assert call('r10_search_memory',query='Timecard',mode='recent')['candidates'][0]['node_id']==hit['node_id']
+    assert call('r10_get_node',node_id=hit['node_id'])['node']['observation_id']==hit['observation_id']
+    assert call('r10_get_evidence',observation_id=hit['observation_id'])['historical']
+
+
+def test_recent_raw_search_never_uses_typed_or_credential_text_as_a_label(sample):
+    root,reader,_=sample
+    secret='Tz8!kQ4wMv'
+    with sqlite3.connect(root/'memory.sqlite3') as db:
+        node={'id':'nt','primitive':'type_text','label':'type_text '+secret,
+              'metadata':{'target_text':'受領確認','context':'password: '+secret}}
+        obs={'id':'ot','created_at':'2026-11-25T10:00:00Z','raw_event':{'primitive':'type_text','args':{'text':secret}}}
+        db.execute('INSERT INTO nodes VALUES(?,?,?,?,?)',('nt','type_text',json.dumps(node),None,obs['created_at']))
+        db.execute('INSERT INTO observations VALUES(?,?,NULL)',('ot',json.dumps(obs)))
+        db.execute('INSERT INTO node_observations VALUES(?,?)',('nt','ot'))
+    result=reader.search('受領確認',mode='recent')
+    assert result['candidates'][0]['node_id']=='nt' and secret not in json.dumps(result)
+    assert not reader.search(secret,mode='recent')['candidates']
+    assert secret not in json.dumps(reader.node('nt','ot'))
+
+
+def test_latest_timeline_points_to_saved_session_only_if_it_contains_latest_observation(sample):
+    root,reader,_=sample
+    start='2026-10-18T00:00:00Z';end='2026-10-18T00:01:00Z'
+    with sqlite3.connect(root/'memory.sqlite3') as db:
+        db.execute('CREATE TABLE events(kind,payload,created_at)')
+        db.execute('INSERT INTO events VALUES(?,?,?)',('recording_session_result',json.dumps(
+            {'started_at':start,'ended_at':end,'state':'saved'}),end))
+    args=reader.status()['recent_recording']['timeline']['arguments']
+    assert args['start']==datetime.fromisoformat(start).astimezone().strftime('%H:%M:%S')
+    assert args['end']==datetime.fromisoformat(end).astimezone().strftime('%H:%M:01')
+    with sqlite3.connect(root/'memory.sqlite3') as db:
+        db.execute("""UPDATE observations SET data=json_set(data,'$.created_at','2026-10-19T12:00:00Z') WHERE id='o2'""")
+    assert set(reader.status()['recent_recording']['timeline']['arguments'])=={'day'}
 
 
 def test_merged_and_retained_publication_sources(sample):

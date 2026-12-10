@@ -330,7 +330,15 @@ class ObservationService:
         self.processing_lag_max = 0.
         # Small capture-time views survive ASR latency without retaining dozens
         # of extra full-resolution screenshots. They are not operation nodes.
+        # Kept only while R10 listens (speech_wanted); speech_context prefers
+        # the full-resolution looks still in ``frames``.
         self.speech_frames = deque(maxlen=80)
+        self.speech_wanted = lambda: False
+        # Speech started: look now (voice-only teaching has no input to
+        # trigger a look). Looks of R10's own window are never speech screens.
+        self.speech_look_requested = False
+        self.speech_looks = deque(maxlen=64)
+        self.own_looks = deque(maxlen=64)
         self.input_times = deque(maxlen=8192)      # meaningful inputs only (not moves)
         self.pending_outcomes = deque(maxlen=128)
         # Settling: the end of the last meaningful input, and whether its screen settled.
@@ -655,6 +663,7 @@ class ObservationService:
             self.assembler.reset(); self.previous = None
             with self.frame_lock:
                 self.frames.clear(); self.speech_frames.clear(); self.latest = None
+                self.speech_looks.clear(); self.own_looks.clear(); self.speech_look_requested = False
                 self.input_frames.clear(); self._pinned_images.clear(); self.input_frame_bytes=0
                 self.frame_generation=self.generation
             self.input_times.clear(); self.pending_outcomes.clear()
@@ -685,9 +694,11 @@ class ObservationService:
                 self.done.wait(.1);continue
             due,trigger=self._watch_due(time.monotonic())
             wait=due-time.monotonic()
-            if wait>0:
+            speech=self.speech_look_requested
+            if wait>0 and not speech:
                 self.wake.wait(min(wait,.25));self.wake.clear()
                 continue
+            self.speech_look_requested=False
             generation=self.generation
             try:
                 started=time.perf_counter()
@@ -710,7 +721,12 @@ class ObservationService:
             own=foreground_pid() in (self.own_pid,*self.extra_own_pids)
             self._note_change(at,frame,generation,report=trigger is None and not own)
             previous=(at,digest)
-            if own:continue
+            if own:
+                with self.frame_lock:self.own_looks.append(at)
+                continue
+            if speech:
+                with self.frame_lock:self.speech_looks.append(at)
+            if not self.speech_wanted():continue
             with self.frame_lock:
                 preview_due=(not self.speech_frames or at-self.speech_frames[-1][0]>=.4)
             if not preview_due:continue
@@ -734,19 +750,58 @@ class ObservationService:
         """The next meaningful input after ``end_at`` (moves are not inputs here)."""
         return next((at for gen,at in self.input_times if gen == generation and at > end_at),None)
 
+    def request_speech_look(self):
+        """The person started speaking: look at the screen now. Called from
+        the audio thread, so it only flags the watch loop."""
+        self.speech_look_requested=True
+        self.wake.set()
+
+    @staticmethod
+    def _spread(items, count=4):
+        """Up to ``count`` items, first and last included, evenly spaced."""
+        if len(items)<=count:return list(items)
+        return [items[i] for i in sorted({round(i*(len(items)-1)/(count-1)) for i in range(count)})]
+
     def speech_context(self, start, end):
-        """Persist up to four real frames during speech, never an ASR-time guess."""
+        """Persist up to four real screens seen while speaking, never an
+        ASR-time guess: the look taken as speech started, then each change.
+
+        Full-resolution looks still held in ``frames`` are kept as stored
+        screens (each distinct screen once, shared with operations); the
+        small history covers looks already rotated out. Looks of R10's own
+        window are not speech screens.
+        """
         if start is None or end is None: return []
         with self.lock:
             if not self.enabled(): return []
+            generation=self.generation
             with self.frame_lock:
-                frames=[(at,image) for at,image in self.speech_frames if start-.5<=at<=end]
-            if not frames:return []
-            selected=sorted({round(i*(len(frames)-1)/min(3,len(frames)-1 or 1)) for i in range(min(4,len(frames)))})
+                own=set(self.own_looks);marks=set(self.speech_looks)
+                full=[(at,image) for at,image in self.frames
+                      if start-.5<=at<=end and at not in own] if self.frame_generation==generation else []
+                small=[(at,image) for at,image in self.speech_frames if start-.5<=at<=end]
+            distinct=[]
+            for at,image in full:
+                key=image.info.get('r10_digest') or id(image)
+                if not distinct or distinct[-1][2]!=key:distinct.append((at,image,key))
+            if distinct:
+                result=[]
+                for at,image,_ in self._spread(distinct):
+                    if not self.enabled() or generation!=self.generation:break
+                    path,temporary=self._frame_file(image,f'speech-{time.monotonic_ns()}.png')
+                    try:
+                        stored=self.store.import_image(path)
+                        self._stored_frame(image,stored)
+                    finally:
+                        if temporary:path.unlink(missing_ok=True)
+                    result.append({'path':stored,'captured_at':at,
+                                   'capture_source':'speech_start_look' if at in marks else 'speech_capture_history',
+                                   'size':list(image.size),'generation':generation})
+                return result
+            if not small:return []
             result=[]
-            for i in selected:
+            for at,image in self._spread(small):
                 if not self.enabled():break
-                at,image=frames[i]
                 import io
                 data=io.BytesIO();image.save(data,'PNG')
                 encoded=data.getvalue();key=hashlib.sha256(encoded).hexdigest()
@@ -909,7 +964,8 @@ class ObservationService:
             try:
                 count=self._process_batch()
                 # Yield between batches; never impose 10ms on every raw move.
-                self.done.wait(.001 if count else .01)
+                # Not recording, no input is queued: look in less often.
+                self.done.wait(.001 if count else .01 if self.enabled() else .1)
             except Exception as exc:
                 self.on_diagnostic('recording_error',{'reason':'input_processing_failed','error':str(exc),'at':time.monotonic()})
                 self.on_status(f'記録失敗: {exc}')

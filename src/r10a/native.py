@@ -4,6 +4,7 @@ Low-level hooks only enqueue raw input. Capturing/learning never runs in a hook.
 """
 from __future__ import annotations
 
+from collections import deque
 import ctypes as C
 import json
 from ctypes import wintypes as W
@@ -13,6 +14,8 @@ import queue
 import sys
 import threading
 import time
+
+from .input_helper import REINSTALL_CAUSES
 
 
 def dpi_aware():
@@ -211,6 +214,16 @@ def _rect(text):
     return (left, top, right, bottom)
 
 
+def _close(*pipes):
+    """Close a process's pipes; one whose other end is gone cannot be flushed, and that is fine."""
+    for pipe in pipes:
+        try:
+            if pipe:
+                pipe.close()
+        except (OSError, ValueError):
+            pass
+
+
 class InputHook:
     """Low-level mouse/keyboard hooks.
 
@@ -220,12 +233,22 @@ class InputHook:
     foreground window and the window under the pointer noted when they
     happened. If the helper cannot start, the in-process hook is used instead.
     ``mode="thread"`` is the in-process hook (the stop panel uses it).
+
+    A helper that ends without being asked to is started again at once, however
+    often that happens. One that keeps ending gives way to the in-process hook
+    until the next ``start``, and hooks that cannot be started are tried again
+    for as long as R10 runs: input is never left unrecorded for good.
     """
+    HELPER_ENDINGS, HELPER_WINDOW = 3, 60.      # so many endings within so many seconds: the in-process hook
+    RETRY_SECONDS = (1., 2., 5., 10., 30.)      # between attempts while the hooks cannot be started; the last repeats
+    ENDED = '入力フックの補助プロセスが終了しました。'
+    NOT_RESTARTED = '入力フックを再開できません: '
+
     def __init__(self, callback, enabled=lambda: True, emergency=lambda: None, allow_injected=lambda:False,
                  mode='thread', *, watch_emergency=True, watch_escape=True):
         self.callback, self.enabled, self.emergency = callback, enabled, emergency
         self.allow_injected=allow_injected
-        self.mode = mode
+        self.mode = self.preferred = mode
         self.watch_emergency = watch_emergency
         self.watch_escape = watch_escape
         self.thread = None
@@ -234,26 +257,53 @@ class InputHook:
         self.ready = threading.Event()
         self._callbacks = []
         self.process = None
+        self.helper_thread = 0                    # the helper's thread that owns the hooks (from its "ready")
         self._stopping = False
-        self.restarts = 0
+        self._control = threading.RLock()         # start, stop and recovery: one at a time
+        self._wake = threading.Event()            # stop() ends a recovery that is waiting
+        self._recovery = None
+        self._ended_at = deque(maxlen=self.HELPER_ENDINGS)
+        self.restarts = 0                         # hooks started again after the helper ended
+        self.restart_failures = 0
+        self.helper_endings = 0                   # helpers that ended without being asked to
+        self.helper_exit_codes = []               # of the last eight (None: it did not end by itself)
+        self.down_since = None                    # since when no input can arrive although it should
+        self.down_seconds = 0.
         self.fallback_reason = None
         self.received=0;self.physical=0;self.injected=0;self.delivered=0
         self.last_received_at=None
         # Screens the helper captured before inputs reached the application.
         self.frames_map=None;self.frames_name=None;self.slot_bytes=0;self.slots=0
         self.preinput_frames=0;self.preinput_lost=0;self.capture_stats=None;self.hook_reinstalls=0
+        self.hook_reinstall_failures=0;self.reinstall_causes={}
         from .emergency import EscapeBurst
         self.escape_burst=EscapeBurst()
 
     def start(self):
         if sys.platform != 'win32':
             raise RuntimeError('Windows input hooks required')
-        if self.thread and self.thread.is_alive():
-            return
+        with self._control:
+            if self.thread and self.thread.is_alive():
+                return
+            if self._stopping:
+                # Stopped on purpose since: that is not time without input (a
+                # helper that ended just as R10 stopped it may have marked it).
+                self.down_since = None
+            self.error = None
+            self.fallback_reason = None
+            self._stopping = False
+            self._wake.clear()
+            self._ended_at.clear()
+            self.mode = self.preferred            # a helper that failed before gets another chance
+            self.ready.clear()
+            self._begin()
+            self._up()
+
+    def _begin(self, helper=True):
+        """Install the hooks: in the helper process when that is wanted and it
+        starts, else in this process. Raises when neither can be done."""
         self.error = None
-        self._stopping = False
-        self.ready.clear()
-        if self.mode == 'process':
+        if self.mode == 'process' and helper:
             try:
                 self._start_process()
                 return
@@ -261,16 +311,28 @@ class InputHook:
                 # Recording must not depend on the helper; keep the old hook.
                 self.fallback_reason = str(exc)
                 self._stop_process()
-                self.mode = 'thread'
                 self.error = None
                 self.ready.clear()
+        self.mode = 'thread'
         self.thread = threading.Thread(target=self._run, daemon=True, name='r10-input-hooks')
         self.thread.start()
         if not self.ready.wait(3):
-            self.stop()
+            self._halt()
             raise RuntimeError('入力フックの開始がタイムアウトしました。')
         if self.error:
+            self.ready.clear()
             raise RuntimeError(self.error)
+
+    def receiving(self):
+        """Whether input can reach R10 now."""
+        if not self.ready.is_set() or not (self.thread and self.thread.is_alive()):
+            return False
+        return self.mode != 'process' or bool(self.process and self.process.poll() is None)
+
+    def _up(self):
+        if self.down_since is not None:
+            self.down_seconds += time.monotonic() - self.down_since
+            self.down_since = None
 
     # -- hooks in their own process ----------------------------------------------
     def _shared_frames(self):
@@ -335,6 +397,8 @@ class InputHook:
                 line = raw.decode('utf-8', 'replace').rstrip('\n')
                 if not self.ready.is_set():
                     if line.startswith('ready'):
+                        fields = line.split('\t')
+                        self.helper_thread = int(fields[2]) if len(fields) > 2 and fields[2].isdigit() else 0
                         self.ready.set()
                     else:
                         self.error = line.partition('\t')[2] or line or 'input helper did not start'
@@ -346,20 +410,58 @@ class InputHook:
                     self.error = str(exc)
         finally:
             started.set()
-            if not self._stopping and self.ready.is_set():
-                self.error = '入力フックの補助プロセスが終了しました。'
-                self.ready.clear()
-                if self.restarts < 3 and process is self.process:
-                    # A crashed helper is restarted; R10 keeps recording.
-                    self.restarts += 1
-                    threading.Thread(target=self._restart_process, daemon=True, name='r10-input-restart').start()
+            if self.ready.is_set() and not self._stopping and process is self.process:
+                self._helper_ended(process)
 
-    def _restart_process(self):
+    def _helper_ended(self, process):
+        """The helper ended and R10 had not asked it to: note how, and bring
+        input back (R10 keeps recording)."""
         try:
-            self._start_process()
-            self.error = None
-        except Exception as exc:
-            self.error = '入力フックを再開できません: ' + str(exc)
+            code = process.wait(3)
+        except Exception:
+            process.kill()
+            code = None
+        _close(process.stdin, process.stdout)
+        if self.process is process:
+            self.process = None
+        now = time.monotonic()
+        self.ready.clear()
+        self.error = self.ENDED
+        if self.down_since is None:
+            self.down_since = now
+        self.helper_endings += 1
+        self.helper_exit_codes = (self.helper_exit_codes + [code])[-8:]
+        self._ended_at.append(now)
+        self._recovery = threading.Thread(target=self._recover, daemon=True, name='r10-input-restart')
+        self._recovery.start()
+
+    def _recover(self):
+        """Start the hooks again: at once, and while that fails, again and
+        again, further apart. Ends when input arrives or R10 stops the hooks."""
+        waits = iter(self.RETRY_SECONDS)
+        while True:
+            with self._control:
+                if self._stopping or self.receiving():
+                    return
+                keeps_ending = (len(self._ended_at) >= self.HELPER_ENDINGS
+                                and time.monotonic() - self._ended_at[0] <= self.HELPER_WINDOW)
+                if keeps_ending:
+                    self.fallback_reason = 'the input helper kept ending'
+                self.mode = self.preferred
+                try:
+                    self._begin(helper=not keeps_ending)
+                    self.error = None
+                    self.restarts += 1
+                    self._up()
+                    return
+                except Exception as exc:
+                    self._halt()                  # nothing half started stays behind
+                    self.restart_failures += 1
+                    self.mode = self.preferred
+                    self.ready.clear()
+                    self.error = self.NOT_RESTARTED + str(exc)
+            if self._wake.wait(next(waits, self.RETRY_SECONDS[-1])):
+                return
 
     def _deliver(self, line):
         parts = line.split('\t')
@@ -375,7 +477,13 @@ class InputHook:
             except (IndexError,ValueError):pass
             return
         if kind == 'w':
-            self.hook_reinstalls += 1
+            # The helper's watchdog asked for its hooks again (see input_helper).
+            if len(parts) > 1 and parts[1] == 'hook_reinstall_failed':
+                self.hook_reinstall_failures += 1
+            else:
+                self.hook_reinstalls += 1
+                cause = parts[3] if len(parts) > 3 and parts[3] in REINSTALL_CAUSES else REINSTALL_CAUSES[0]
+                self.reinstall_causes[cause] = self.reinstall_causes.get(cause, 0) + 1
             return
         frame = 0
         if kind == 'm':
@@ -412,13 +520,13 @@ class InputHook:
         process, self.process = self.process, None
         if process is None:
             return
-        try:
-            if process.stdin:
+        if process.poll() is None and process.stdin:
+            try:
                 process.stdin.write(b'q\n')
                 process.stdin.flush()
-                process.stdin.close()
-        except OSError:
-            pass
+            except (OSError, ValueError):
+                pass
+        _close(process.stdin)                 # the helper also ends when its stdin closes
         try:
             process.wait(2)
         except Exception:
@@ -501,27 +609,47 @@ class InputHook:
             for handle in handles:
                 user.UnhookWindowsHookEx(handle)
 
-    def stop(self):
-        self._stopping = True
+    def _halt(self):
+        """End the hooks that run now (stop() also ends a recovery)."""
         if self.mode == 'process':
             self._stop_process()
         elif self.thread_id:
             C.windll.user32.PostThreadMessageW(self.thread_id,0x12,0,0)
-        if self.thread:
+            self.thread_id = 0
+        if self.thread and self.thread is not threading.current_thread():
             self.thread.join(2)
-        if self.frames_map is not None:
-            try:self.frames_map.close()
-            except (BufferError,ValueError):pass
-            self.frames_map=None
+
+    def stop(self):
+        self._stopping = True
+        self._wake.set()
+        with self._control:
+            self._halt()
+            self._up()
+            if self.frames_map is not None:
+                try:self.frames_map.close()
+                except (BufferError,ValueError):pass
+                self.frames_map=None
+        recovery = self._recovery
+        if recovery and recovery is not threading.current_thread():
+            recovery.join(2)
 
     def diagnostics(self):
+        down = self.down_since
         return {'ready':self.ready.is_set(),'alive':bool(self.thread and self.thread.is_alive()),
+                'receiving':self.receiving(),
                 'error':self.error,'received':self.received,'physical':self.physical,
                 'injected':self.injected,'delivered':self.delivered,'last_received_at':self.last_received_at,
                 'mode':self.mode,'helper_pid':self.process.pid if self.process else None,
-                'restarts':self.restarts,'fallback_reason':self.fallback_reason,
+                'restarts':self.restarts,'restart_failures':self.restart_failures,
+                'helper_endings':self.helper_endings,'helper_exit_codes':list(self.helper_exit_codes),
+                # Without a working hook: now, and in all since R10 started.
+                'down_for':round(time.monotonic()-down,1) if down is not None else 0.,
+                'down_seconds':round(self.down_seconds+(time.monotonic()-down if down is not None else 0.),1),
+                'fallback_reason':self.fallback_reason,
                 'preinput_frames':self.preinput_frames,'preinput_lost':self.preinput_lost,
-                'capture':self.capture_stats,'hook_reinstalls':self.hook_reinstalls}
+                'capture':self.capture_stats,'hook_reinstalls':self.hook_reinstalls,
+                'hook_reinstall_failures':self.hook_reinstall_failures,
+                'hook_reinstall_causes':dict(self.reinstall_causes)}
 
     def accept_input(self,injected,extra):
         return extra!=R10_INPUT_TAG and (not injected or bool(self.allow_injected()))

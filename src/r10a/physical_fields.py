@@ -79,7 +79,7 @@ def _legacy_fields(passive, records, cancel=lambda:None):
     return result
 
 
-def extract_physical_fields(passive,records,cancel=lambda:None):
+def extract_physical_fields(passive,records,cancel=lambda:None,*,summarize=True):
     """Extract bounded click/key/Tab chains and retain all original actions.
 
     Tab destinations require an observed focus-border transfer. Enter or a
@@ -158,6 +158,13 @@ def extract_physical_fields(passive,records,cancel=lambda:None):
     # Older captures without visible input borders retain their witnessed
     # literal sequence, but cannot acquire a semantic role by guessing.
     result += [f for f in _legacy_fields(passive,records,cancel) if f['focus_observation_id'] not in covered]
+    if summarize:
+        summarize_field_variation(result)
+    return result
+
+
+def summarize_field_variation(result):
+    """Aggregate observation values after all recording sections are collected."""
     groups={}
     for row in result:groups.setdefault(row['field_id'],[]).append(row)
     for variants in groups.values():
@@ -165,7 +172,6 @@ def extract_physical_fields(passive,records,cancel=lambda:None):
         for row in variants:
             row['observed_values']=values
             row['status']='observed_variation' if len(values)>1 else 'literal_observation'
-    return result
 
 
 def fields_for_procedure(document,procedure):

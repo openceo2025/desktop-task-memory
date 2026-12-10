@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 
 from test_recording_session import controller
-from r10a.home_view import SECRET_WARNING, home_state, recording_line
+from r10a.home_view import INPUT_BACK_NOTICE, INPUT_LOST, INPUT_LOST_NOTICE, SECRET_WARNING, home_state, recording_line
 from r10a.pet.view import PetView
 from r10a.pet_adapter import PetAdapter
 
@@ -12,7 +12,7 @@ def test_daily_buttons_keep_the_labels_of_the_company_checklist():
     assert idle['key'] == 'idle' and idle['primary'] == ('記録を開始', 'toggle_recording', True)
     recording = home_state({'mode': 'observing', 'observing': True, 'recording': True})
     assert recording['key'] == 'recording' and recording['color'] == 'red'
-    assert recording['primary'] == ('記録を終了して整理', 'toggle_recording', True)
+    assert recording['primary'] == ('記録を終了して保存', 'toggle_recording', True)
     assert recording['secondary'] == (('記録を止める（パスワード入力前）', 'stop_recording'),)
     assert recording['warning'] == SECRET_WARNING and 'パスワード' in recording['warning']
     assert recording['window_title'] == 'Desktop Task Memory · 記録中'
@@ -109,7 +109,7 @@ def test_quit_asks_only_while_recording_or_organizing(monkeypatch):
         app, calls, _ = app_without_tk(key)
         app._request_quit()
         assert calls == ['show'] and 'close' not in calls
-    assert '記録を終了して整理' in asked[0] and '記録は消えません' in asked[1]
+    assert '記録を終了して保存' in asked[0] and '記録は消えません' in asked[1]
     monkeypatch.setattr(ui.messagebox, 'askyesno', lambda *a, **kw: True)
     app, calls, _ = app_without_tk('recording')
     app._request_quit()
@@ -128,7 +128,7 @@ def test_pet_menu_lists_recording_items_from_the_current_state():
     app._toggle_recording = lambda: None
     app._stop_recording_for_secret = lambda: None
     app._home = {'key': 'recording'}
-    assert [label for label, _ in app._pet_recording_menu()] == ['記録を終了して整理', '記録を止める（パスワード入力前）']
+    assert [label for label, _ in app._pet_recording_menu()] == ['記録を終了して保存', '記録を止める（パスワード入力前）']
     app._home = {'key': 'idle'}
     assert [label for label, _ in app._pet_recording_menu()] == ['記録を開始']
     app._home = {'key': 'organizing'}
@@ -137,7 +137,7 @@ def test_pet_menu_lists_recording_items_from_the_current_state():
                            hidden=False, toggle_hidden=None, on_show_main=None, on_stop=None, quit_app=None)
     app._home = {'key': 'recording'}
     labels = [item.label for item in PetView._menu_items(view)]
-    assert labels[:2] == ['記録を終了して整理', '記録を止める（パスワード入力前）'] and '■ 止める' in labels
+    assert labels[:2] == ['記録を終了して保存', '記録を止める（パスワード入力前）'] and '■ 止める' in labels
 
 
 class FakeView:
@@ -210,3 +210,35 @@ def test_main_window_folds_details_and_remembers_the_choice(controller, monkeypa
         # on a worker thread, each one waits about a second for the Tk main loop.
         del app, root
         __import__('gc').collect()
+
+
+def test_a_recording_without_input_is_said_on_the_home_card():
+    snapshot = {'mode': 'observing', 'observing': True, 'recording': True,
+                'recording_health': {'input': {'receiving': False, 'down_for': 6.5}}}
+    state = home_state(snapshot)
+    assert state['key'] == 'recording' and state['title'] == '記録中（入力を記録できていません）'
+    assert state['window_title'] == 'Desktop Task Memory · 記録中（入力を記録できていません）' and state['detail'].startswith(INPUT_LOST)
+    assert state['warning'] == SECRET_WARNING and state['primary'] == ('記録を終了して保存', 'toggle_recording', True)
+    # Starting the hooks again takes under a second; an older snapshot says nothing about input.
+    for health in ({'receiving': False, 'down_for': 1.}, {'receiving': True, 'down_for': 0.}, {'receiving': None}, {}):
+        quiet = home_state({**snapshot, 'recording_health': {'input': health}})
+        assert quiet['title'] == '記録中' and 'input_lost' not in quiet
+
+
+def test_teruteru_says_once_that_input_is_lost_and_once_that_it_is_back():
+    app, _, notes = app_without_tk('recording')
+    for lost in (False, True, True, False, False):
+        app._tell_input_state({'key': 'recording', **({'input_lost': True} if lost else {})})
+    assert [text for text, _ in notes] == [INPUT_LOST_NOTICE, INPUT_BACK_NOTICE]
+    # Hidden while R10 itself types: said as soon as it can be.
+    answers = iter([False, True])
+    app.execution_overlay = SimpleNamespace(notify=lambda text, buttons=(): next(answers))
+    app._tell_input_state({'key': 'recording', 'input_lost': True})
+    assert not app._input_lost_told
+    app._tell_input_state({'key': 'recording', 'input_lost': True})
+    assert app._input_lost_told
+    # The recording ended meanwhile: there is nothing to say about it.
+    app, _, notes = app_without_tk('idle')
+    app._input_lost_told = True
+    app._tell_input_state({'key': 'idle'})
+    assert notes == [] and not app._input_lost_told

@@ -189,7 +189,7 @@ def test_background_job_scan_continues_when_all_skill_examples_are_cached(monkey
     monkeypatch.setattr(SourceSnapshot,'window',lambda *args,**kwargs:(SimpleNamespace(active_records=lambda:[]),0))
     learner=SkillLearner(passive,k,model)
     monkeypatch.setattr(learner,'run_chunk',lambda *args:{'processed':0,'ready':4})
-    c=SimpleNamespace(selector=SimpleNamespace(propose_skill=True),running=False,enabled=True,
+    c=SimpleNamespace(selector=SimpleNamespace(propose_skill=True),running=False,enabled=True,nightly_publish=False,
         rem_active=False,_dream_lock=Lock(),epoch=1,done=Event(),knowledge=k,skills=learner,
         store=SimpleNamespace(log_event=lambda *a,**kw:None),semantic_state={'status':'disabled'},
         business=SimpleNamespace(semantic=None),_refresh_knowledge=lambda *a,**kw:None)
@@ -217,7 +217,7 @@ def test_background_retries_publication_after_saved_batch_and_restart(monkeypatc
         attempts.append(True)
         if len(attempts)==1:raise InterruptedError('publication interrupted')
         doc['settings']={'job_hypotheses_hash':k.job_candidates_hash()}
-    c=SimpleNamespace(selector=SimpleNamespace(propose_skill=True),running=False,enabled=True,
+    c=SimpleNamespace(selector=SimpleNamespace(propose_skill=True),running=False,enabled=True,nightly_publish=False,
         rem_active=False,_dream_lock=Lock(),epoch=1,done=Event(),knowledge=k,skills=learner,
         store=SimpleNamespace(log_event=lambda *a,**kw:None),semantic_state={'status':'disabled'},
         business=SimpleNamespace(semantic=None),_refresh_knowledge=refresh)

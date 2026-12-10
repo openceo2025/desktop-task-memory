@@ -17,7 +17,45 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
-from .embedding import EmbeddingUnavailable
+from .embedding import EmbeddingUnavailable, MODEL_ID
+from .knowledge_schema import canonical, digest
+
+
+def _concept_views(document, cancel):
+    """The owner metadata and unique textual views promised by this knowledge revision."""
+    from .skill_effects import subject_description, verified_concept
+    from .skill_jobs import verified_job
+
+    revision = document['revision_id']
+    concepts = {row['id']: row for row in document.get('abstractions', [])}
+    reviews = {}
+    for hypothesis in document.get('execution_hypotheses', []):
+        reviews.setdefault(hypothesis['concept_id'], []).append(hypothesis['text'])
+    for default_level, rows in [('claim', document.get('claims', [])), ('concept', document.get('abstractions', []))]:
+        for row in rows:
+            cancel()
+            level = row.get('level', default_level)
+            eligibility = row.get('execution_eligibility', 'unbound')
+            if (level == 'skill' and not verified_concept(row)) or (level == 'job' and not verified_job(row)):
+                eligibility = 'unbound'
+            owner = (row['id'], revision, level, canonical(row.get('scope', {})), row.get('lifecycle', 'active'), eligibility)
+            texts = [row.get('description', row.get('text', '')), row.get('result_description', '')]
+            children = [concepts[c['skill_id']] for c in row.get('calls', []) if c['skill_id'] in concepts] if level == 'job' else [row]
+            for child in children:
+                parameters = child.get('inputs', [])
+                if parameters:
+                    fields = ' / '.join(str(p.get('label', '')) + ' role=' + str(p.get('role', 'unknown')) +
+                                        ' type=' + str(p.get('type', 'string')) for p in parameters)
+                    texts.append(child.get('description', '') + ' / 入力欄: ' + fields)
+                effects = [r.get('effect', {}) for r in child.get('realizations', [])] or [child.get('effect_contract', {})]
+                for effect in effects:
+                    subject = subject_description(effect.get('context'))
+                    if subject:
+                        texts.append(child.get('result_description', '') + ' / ' + subject)
+            # Hypotheses aid retrieval but never satisfy runtime goal coverage.
+            texts.extend(h['text'] for h in row.get('hypothesis_descriptions', []) if h.get('status') == 'unverified')
+            texts.extend(reviews.get(row['id'], ()))
+            yield owner, tuple(dict.fromkeys(text for text in texts if text))
 
 
 class SemanticIndex:
@@ -51,10 +89,12 @@ class SemanticIndex:
                 FOREIGN KEY(model_id, source_hash) REFERENCES semantic_vectors(model_id, source_hash)
             );
             CREATE INDEX IF NOT EXISTS semantic_by_node ON semantic_representations(model_id, node_id);
+            CREATE INDEX IF NOT EXISTS semantic_by_observation ON semantic_representations(observation_id);
             CREATE TABLE IF NOT EXISTS semantic_owners (
                 owner_id TEXT NOT NULL, revision_id TEXT NOT NULL, level TEXT NOT NULL,
                 scope TEXT NOT NULL, lifecycle TEXT NOT NULL, eligibility TEXT NOT NULL DEFAULT 'unbound',
                 PRIMARY KEY(owner_id,revision_id));
+            CREATE INDEX IF NOT EXISTS semantic_owners_by_revision ON semantic_owners(revision_id);
         """)
         if 'eligibility' not in {r[1] for r in self._db.execute('PRAGMA table_info(semantic_owners)')}:
             self._db.execute("ALTER TABLE semantic_owners ADD COLUMN eligibility TEXT NOT NULL DEFAULT 'unbound'")
@@ -149,14 +189,21 @@ class SemanticIndex:
 
     def search(self, text: str = "", image=None, limit: int = 9,
                allowed_ids: Iterable[str] | None = None, allowed_observations: Iterable[str] | None = None,
-               allowed_texts_by_node: dict[str,set[str]] | None = None) -> list[tuple[str, float]]:
+               allowed_texts_by_node: dict[str,set[str]] | None = None,
+               pictures_any_text: bool = False) -> list[tuple[str, float]]:
         return [(hit['node_id'],hit['score']) for hit in self.search_hits(
-            text,image,limit,allowed_ids,allowed_observations,allowed_texts_by_node)]
+            text,image,limit,allowed_ids,allowed_observations,allowed_texts_by_node,pictures_any_text)]
 
     def search_hits(self, text: str = "", image=None, limit: int = 9,
                     allowed_ids: Iterable[str] | None = None, allowed_observations: Iterable[str] | None = None,
-                    allowed_texts_by_node: dict[str,set[str]] | None = None) -> list[dict]:
-        """Keep the exact winning observation beside the cosine score."""
+                    allowed_texts_by_node: dict[str,set[str]] | None = None,
+                    pictures_any_text: bool = False) -> list[dict]:
+        """Keep the exact winning observation beside the cosine score.
+
+        ``allowed_texts_by_node`` retires views of revised meanings. With
+        ``pictures_any_text`` it applies to text views only: a picture view
+        is embedded once and keeps whatever text it was joined to then.
+        """
         if not isinstance(limit, int) or limit < 1:
             raise ValueError("limit must be a positive integer")
         started=time.perf_counter()
@@ -170,12 +217,13 @@ class SemanticIndex:
             params.append(json.dumps(sorted(set(allowed_observations))))
         with self._lock:
             self._check()
-            rows = self._db.execute("""SELECT DISTINCT r.node_id, r.source_hash, r.observation_id, v.dimension, v.vector, v.text
-                FROM semantic_representations r JOIN semantic_vectors v
+            rows = self._db.execute("""SELECT DISTINCT r.node_id, r.source_hash, r.observation_id, v.dimension, v.vector, v.text,
+                v.image_sha256 FROM semantic_representations r JOIN semantic_vectors v
                 ON r.model_id=v.model_id AND r.source_hash=v.source_hash WHERE """+' AND '.join(clauses),
                 params).fetchall()
         if allowed_texts_by_node is not None:
-            rows=[row for row in rows if row['text'] in allowed_texts_by_node.get(row['node_id'],set())]
+            rows=[row for row in rows if (pictures_any_text and row['image_sha256'])
+                  or row['text'] in allowed_texts_by_node.get(row['node_id'],set())]
         self.last_search={'sql_rows':len(rows),'comparisons':0,'elapsed_seconds':time.perf_counter()-started}
         if not rows:
             return []
@@ -196,44 +244,88 @@ class SemanticIndex:
         return sorted(best.values(),key=lambda item:(-item['score'],item['node_id']))[:limit]
 
     def index_concepts(self, document, cancel=lambda:None):
-        revision=document['revision_id'];count=0
-        concepts={c['id']:c for c in document.get('abstractions',[])}
-        for level, rows in [('claim',document.get('claims',[])),('concept',document.get('abstractions',[]))]:
-            for row in rows:
-                cancel()
-                from .skill_effects import verified_concept
-                from .skill_jobs import verified_job
-                eligibility=row.get('execution_eligibility','unbound')
-                if row.get('level')=='skill' and not verified_concept(row):eligibility='unbound'
-                if row.get('level')=='job' and not verified_job(row):eligibility='unbound'
-                # The revision pointer is the authority; incomplete indexing
-                # remains explicit and never changes execution eligibility.
-                with self._lock,self._db:
-                    self._db.execute('INSERT OR REPLACE INTO semantic_owners VALUES(?,?,?,?,?,?)',
-                        (row['id'],revision,row.get('level',level),json.dumps(row.get('scope',{})),row.get('lifecycle','active'),
-                         eligibility))
-                texts=[row.get('description',row.get('text','')), row.get('result_description','')]
-                from .skill_effects import subject_description
-                children=[concepts[c['skill_id']] for c in row.get('calls',[]) if c['skill_id'] in concepts] if row.get('level')=='job' else [row]
-                for child in children:
-                    parameters=child.get('inputs',[])
-                    if parameters:texts.append(child.get('description','')+' / 入力欄: '+
-                        ' / '.join(str(p.get('label',''))+' role='+str(p.get('role','unknown'))+
-                                   ' type='+str(p.get('type','string')) for p in parameters))
-                    effects=[r.get('effect',{}) for r in child.get('realizations',[])] or [child.get('effect_contract',{})]
-                    for effect in effects:
-                        subject=subject_description(effect.get('context'))
-                        if subject:texts.append(child.get('result_description','')+' / '+subject)
-                # Hypotheses help candidate retrieval, but cannot change the
-                # authoritative effect label or satisfy runtime goal coverage.
-                texts += [h['text'] for h in row.get('hypothesis_descriptions',[]) if h.get('status')=='unverified']
-                texts += [h['text'] for h in document.get('execution_hypotheses',[])
-                          if h['concept_id']==row['id']]
-                for text in dict.fromkeys(texts):
-                    if text:
-                        self.index(row['id'],text,observation_id=revision,should_commit=lambda:(cancel() or True))
-                        count+=1
+        count = 0
+        for owner, texts in _concept_views(document, cancel):
+            with self._lock, self._db:
+                self._db.execute('INSERT OR REPLACE INTO semantic_owners VALUES(?,?,?,?,?,?)', owner)
+            for text in texts:
+                self.index(owner[0], text, observation_id=document['revision_id'], should_commit=lambda: (cancel() or True))
+                count += 1
         return count
+
+    def missing_text_vectors(self, texts, cancel=lambda:None):
+        hashes = set()
+        for text in texts:
+            cancel()
+            hashes.add(self._source(text,None)[0])
+        with self._lock:
+            self._check()
+            return self._db.execute('''SELECT COUNT(*) FROM json_each(?) required WHERE NOT EXISTS (
+                SELECT 1 FROM semantic_vectors WHERE model_id=? AND source_hash=required.value)''',
+                (json.dumps(sorted(hashes)),self.model_id)).fetchone()[0]
+
+    def verify_candidate_concepts(self, document, cancel=lambda: None):
+        """Check one revision in a single read snapshot without inference or repair.
+
+        The receipt counts refer to exact owners and unique (owner, text) views.
+        An empty receipt only verifies that an empty projection was persisted.
+        """
+        cancel()
+        revision = document['revision_id']
+        if revision != 'kr-' + digest({k: v for k, v in document.items() if k != 'revision_id'})[:32]:
+            raise ValueError('Candidate revision does not match its document')
+        owners, views = {}, {}
+        for owner, texts in _concept_views(document, cancel):
+            owner_id = owner[0]
+            if owner_id in owners:
+                raise ValueError('Duplicate candidate concept owner')
+            owners[owner_id] = owner
+            for text in texts:
+                source_hash = self._source(text, None)[0]
+                views[owner_id, source_hash] = text
+        counts = {'revision_id': revision, 'model_id': MODEL_ID, 'dimension': 768,
+                  'owners': len(owners), 'views': len(views)}
+        with self._lock:
+            self._check()
+            if self.model_id != MODEL_ID or self.dimension != 768:
+                raise EmbeddingUnavailable('Candidate requires the fixed 768-dimensional EmbeddingGemma model')
+            own_transaction = not self._db.in_transaction
+            if own_transaction:
+                self._db.execute('BEGIN')
+            try:
+                for row in self._db.execute('SELECT * FROM semantic_owners WHERE revision_id=?', (revision,)):
+                    cancel()
+                    owner = (row['owner_id'], revision, row['level'], canonical(json.loads(row['scope'])),
+                             row['lifecycle'], row['eligibility'])
+                    if owners.pop(row['owner_id'], None) != owner:
+                        raise ValueError('Candidate concept owner metadata mismatch')
+                if owners:
+                    raise ValueError('Missing candidate concept owners')
+                rows = self._db.execute('''
+                    SELECT r.node_id,r.model_id,r.source_hash,v.text,v.dimension,v.vector,v.image_sha256
+                    FROM semantic_representations r LEFT JOIN semantic_vectors v
+                    ON r.model_id=v.model_id AND r.source_hash=v.source_hash WHERE r.observation_id=?
+                ''', (revision,))
+                for row in rows:
+                    cancel()
+                    text = views.pop((row['node_id'], row['source_hash']), None)
+                    if (text is None or row['model_id'] != MODEL_ID or row['text'] != text
+                            or row['image_sha256'] != ''):
+                        raise ValueError('Unexpected candidate concept view')
+                    blob = row['vector']
+                    if row['dimension'] != 768 or not isinstance(blob, bytes) or len(blob) != 768 * 4:
+                        raise ValueError('Invalid candidate vector shape')
+                    vector = struct.unpack('<768f', blob)
+                    norm_squared = math.fsum(v * v for v in vector)
+                    if not math.isclose(norm_squared, 1.0, rel_tol=1e-5):
+                        raise ValueError('Candidate vector must be finite and unit length')
+                if views:
+                    raise ValueError('Missing candidate concept views')
+                cancel()
+            finally:
+                if own_transaction:
+                    self._db.rollback()
+        return counts
 
     def retrieve_concepts(self, text, revision_id, scope=None, levels=('skill','job','claim'), limit=8, executable_only=False):
         from .skill_schema import scope_matches

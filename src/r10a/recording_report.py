@@ -33,8 +33,11 @@ def recording_origin(session):
 
 def recording_detail(session):
     audit=session.get('click_evidence');extra=''
+    if session.get('input_down_seconds'):
+        extra=(f"\nこの記録の間、入力の受け口が止まっていた時間が約{round(session['input_down_seconds'])}秒あります。"
+               'その間の操作は保存されていません。')
     if audit:
-        extra=(f"\n保存したクリック {audit['clicks']}件の画像確認：操作前 {audit['missing_before']}件・"
+        extra+=(f"\n保存したクリック {audit['clicks']}件の画像確認：操作前 {audit['missing_before']}件・"
                f"対象 {audit['missing_target']}件・単独の操作結果 {audit['missing_after']}件が不足。"
                '連続した手順全体の完了確認とは別の内訳です。')
     if session.get('recording_errors'):

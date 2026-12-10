@@ -101,16 +101,30 @@ class LocalEmbedder:
             raise EmbeddingUnavailable(f"Invalid embedding response: {exc}") from exc
 
 
+def background_threads(cpu_count: int | None = None) -> int:
+    """CPU threads for embedding beside the person's own work: half the
+    processors, at most four, so a 4-vCPU office PC keeps two free."""
+    count = cpu_count if cpu_count is not None else (os.cpu_count() or 2)
+    return max(1, min(4, int(count) // 2))
+
+
 class EmbeddingServer:
-    """An owned CPU-only child; no global runtime/Python/GPU changes."""
+    """An owned CPU-only child; no global runtime/Python/GPU changes.
+
+    ``background`` starts it below normal priority, without busy-wait polling,
+    so the person's applications (and remote-control tools) are served first.
+    """
     def __init__(self, directory: str | Path, *, port: int = 8098,
-                 manifest: str | Path | None = None) -> None:
+                 manifest: str | Path | None = None, threads: int | None = None,
+                 background: bool = False) -> None:
         if not 1024 <= port <= 65535:
             raise ValueError("Invalid embedding server port")
         self.directory = Path(directory)
         self.port = port
         self.url = f"http://127.0.0.1:{port}"
         self.manifest = Path(manifest) if manifest else Path(__file__).resolve().parents[2] / "tools" / "runtime" / "embedding-manifest.json"
+        self.threads = max(1, int(threads)) if threads else min(8, os.cpu_count() or 4)
+        self.background = bool(background)
         self.process = None
         self._log = None
 
@@ -131,13 +145,19 @@ class EmbeddingServer:
                 raise EmbeddingUnavailable(f"Embedding {name} file is missing; rerun tools/setup_embedding.py")
         command = [assets["executable"], "-m", assets["model"], "--mmproj", assets["mmproj"],
                    "--embedding", "--pooling", "mean", "--embd-normalize", "2", "-ngl", "0",
-                   "-c", "4096", "-b", "4096", "-ub", "4096", "-t", str(min(8, os.cpu_count() or 4)),
+                   "-c", "4096", "-b", "4096", "-ub", "4096", "-t", str(self.threads),
                    "--host", "127.0.0.1", "--port", str(self.port)]
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if self.background:
+            # Low thread priority and no spinning between work items; the
+            # process class below normal keeps it behind interactive programs.
+            command += ["--prio", "-1", "--poll", "0"]
+            flags |= getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
         self.directory.mkdir(parents=True, exist_ok=True)
         self._log = (self.directory / "embedding-server.log").open("ab")
         try:
             self.process = subprocess.Popen(command, stdout=self._log, stderr=self._log,
-                                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                            creationflags=flags)
             (self.directory / "embedding-server.json").write_text(json.dumps({
                 "pid": self.process.pid, "url": self.url, "model_id": MODEL_ID, "command": command}, indent=2), encoding="utf-8")
             deadline = time.monotonic() + timeout

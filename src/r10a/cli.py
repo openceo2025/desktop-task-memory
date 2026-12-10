@@ -56,14 +56,54 @@ def replay_check(output):
 
 def main():
     parser=argparse.ArgumentParser(description=f'{APP_NAME} — 画面と入力から手続き知を学ぶ')
-    parser.add_argument('--data',type=Path,default=ROOT/'data')
+    parser.add_argument('--data',type=Path)
     parser.add_argument('--doctor',action='store_true',help='環境・ローカル接続を読み取り診断')
     parser.add_argument('--replay-check',action='store_true',help='実操作なしの統合検証')
     parser.add_argument('--output',type=Path)
     parser.add_argument('--demo',action='store_true',help='実画面を記録しない独立デモUI')
     parser.add_argument('--no-model-start',action='store_true',help='モデルサーバーを自動起動しない')
     parser.add_argument('--off',action='store_true',help='観察をOFFにした状態で起動')
+    preview=parser.add_mutually_exclusive_group()
+    preview.add_argument('--nightly-publish',action='store_true',
+                         help='手動と指定時刻の整理を検証付き公開に切り替える')
+    preview.add_argument('--nightly-preview',action='store_true',help='検証用コピーで、手動と夜間の整理を試す')
+    preview.add_argument('--nightly-preview-once',action='store_true',help='検証用コピーで整理の候補を一回作る')
+    preview.add_argument('--nightly-publish-once',action='store_true',
+                         help='検証用コピーで全履歴を整理し、検証済みの版をMCP用に公開する')
+    preview.add_argument('--nightly-now',action='store_true',
+                         help='R10を閉じた状態で、使っているdataの夜間整理を今すぐ一回行い、公開する')
+    parser.add_argument('--nightly-cpu-speech',action='store_true',
+                        help='単発の検証で、接続済みCPUモデルによる音声整理を明示的に許可する')
     args=parser.parse_args()
+    if args.nightly_cpu_speech and not args.nightly_publish_once:
+        parser.error('--nightly-cpu-speech は --nightly-publish-once の検証時に指定してください。')
+    if args.nightly_preview or args.nightly_preview_once or args.nightly_publish_once:
+        if (args.data is None or args.data.resolve()==(ROOT/'data').resolve()
+                or not (args.data/'memory.sqlite3').is_file() or args.demo):
+            parser.error('夜間整理の検証には memory.sqlite3 を含む検証用コピーを --data で指定してください。')
+    if args.data is None:
+        args.data=ROOT/'data'
+    if args.nightly_now:
+        from .nightly_run import run_nightly_now
+        raise SystemExit(run_nightly_now(args.data))
+    if args.nightly_preview_once or args.nightly_publish_once:
+        from contextlib import closing
+        from .knowledge_store import KnowledgeStore
+        if args.nightly_publish_once:
+            from .nightly_memory import publish_verification_copy as organize
+        else:
+            from .nightly import prepare_verification_copy as organize
+
+        preferences_path=args.data/'preferences.json'
+        preferences=json.loads(preferences_path.read_text(encoding='utf-8')) if preferences_path.is_file() else {}
+        setup={'start_embedding':not args.no_model_start,'allow_cpu_speech':args.nightly_cpu_speech,
+               'learn_explanations':preferences.get('learn_explanations',True)} if args.nightly_publish_once else {}
+        with closing(KnowledgeStore(args.data/'knowledge.sqlite3')) as knowledge:
+            report=organize(knowledge,args.data/'memory.sqlite3',int(preferences.get('dream_hour',3)),**setup)
+        print(json.dumps(report,ensure_ascii=False,indent=2))
+        if report['state']!=('complete' if args.nightly_publish_once else 'prepared'):
+            raise SystemExit(1)
+        return
     if args.doctor:
         report=doctor()
         if args.output:
@@ -90,7 +130,15 @@ def main():
         controller.observer.latest=screen()
         controller.status='デモ用の合成画面です。PCの観察・操作は行いません。'
     else:
-        controller=Controller(args.data,auto_model=not args.no_model_start)
+        # One R10 per data folder: a second window, or tonight's organization
+        # started from Run-R10-Nightly.cmd, must not write under this one.
+        from .nightly_run import DataFolderBusy,hold_data_folder
+        try:hold=hold_data_folder(args.data,'app')
+        except DataFolderBusy as busy:
+            print(busy,file=sys.stderr);raise SystemExit(1)
+        controller=Controller(args.data,auto_model=not (args.no_model_start or args.nightly_preview),
+                              nightly_preview=args.nightly_preview,nightly_publish=args.nightly_publish)
+        controller.data_folder_hold=hold
     if args.off: controller.set_observing(False)
     controller.start()
     try: ui_main(controller)

@@ -8,7 +8,7 @@ import pytest
 
 from r10a.grounding import Grounder,VisualMatch
 from r10a.model import Selection
-from r10a.passive import PassiveMemory,phrases
+from r10a.passive import PassiveMemory,RecordedPaths,phrases
 from r10a.runtime import GraphMachine
 from r10a.schema import Node,Edge,ArgumentBinding as B
 from r10a.store import Store
@@ -77,6 +77,15 @@ def test_sidebar_label_alone_never_proves_completion(evidence):
     e=evidence;records=e.memory.observations();node,obs=records[0]
     target=e.memory.target(node,obs)
     assert e.memory.completion(node,obs,target,(10.5,obs.screenshot_path,'direct_outcome',obs.id),lambda:None) is None
+
+
+def test_direct_result_is_preserved_when_next_job_has_a_later_before_frame(evidence):
+    records=evidence.memory.observations()
+    observation=records[0][1]
+    explicit=observation.screenshot_path
+    assert evidence.memory.after(records,0)[2]=='next_before_frame'
+    observation.raw_event['outcomes']=[{'captured_at':10.5,'screenshot_path':explicit}]
+    assert evidence.memory.after(records,0)==(10.5,explicit,'direct_outcome',observation.id)
 
 
 @pytest.mark.parametrize('answer,confidence,uncertain',[
@@ -163,6 +172,55 @@ def test_following_before_alone_does_not_repair_missing_graph_edge(evidence):
     records[0][1].raw_event['outcomes']=[{'captured_at':12.95,'screenshot_path':records[1][1].screenshot_path}]
     assert len(evidence.memory.paths(records,1))==2
     assert evidence.store.list_edges()==[]
+
+
+def test_many_goals_share_one_graph_read_and_keep_the_evidence_and_length_bounds(evidence, monkeypatch):
+    memory = evidence.memory
+    records = [(SimpleNamespace(id=str(i)), None) for i in range(600)]
+    edges = [Edge(str(i - 1), str(i), id=f'step-{i}') for i in range(1, 600) if i != 280]
+    edges.append(Edge('279', '280', condition={'requires': 'confirmation'}))
+    graph_reads = []
+    gaps_checked = []
+
+    def load_edges():
+        graph_reads.append(True)
+        return edges
+
+    def missing_edge(records, index):
+        gaps_checked.append(index)
+        return None
+
+    monkeypatch.setattr(memory.store, 'list_edges', load_edges)
+    monkeypatch.setattr(memory, '_infer_adjacent_edge', missing_edge)
+    index = RecordedPaths(memory, records, lambda: None)
+    assert not index.connects(0, 599)
+    assert not graph_reads
+    paths = list(index.paths(599))
+    assert len(paths) == 256
+    assert paths[-1][0] == list(range(344, 600))
+    assert [edge.id for edge in paths[-1][1]] == [f'step-{i}' for i in range(345, 600)]
+    assert not gaps_checked
+    assert index.connects(344, 599)
+    assert not index.connects(279, 284)
+    assert list(index.paths(284))[-1][0] == list(range(280, 285))
+    assert len(graph_reads) == 1
+    assert gaps_checked == [280]
+
+
+def test_inferred_path_rechecks_evidence_in_the_next_pass(evidence):
+    memory = evidence.memory
+    records = memory.observations()
+    with memory.store.transaction():
+        memory.store._conn.execute('DELETE FROM edges')
+    records[0][1].raw_event['outcomes'] = [
+        {'captured_at': 12.95, 'screenshot_path': records[1][1].screenshot_path}]
+    index = RecordedPaths(memory, records, lambda: None)
+    assert index.connects(0, 1)
+    indices, edges = list(index.paths(1))[-1]
+    assert indices == [0, 1]
+    assert edges[0].stats['source_observation_ids'] == [record.id for _, record in records]
+    records[0][1].raw_event['clock_id'] = 'other-clock'
+    assert not RecordedPaths(memory, records, lambda: None).connects(0, 1)
 
 
 def test_scroll_burst_is_bounded_and_preserves_original_inputs(evidence,monkeypatch,tmp_path):

@@ -22,11 +22,15 @@ from r10a.schema import Node,ArgumentBinding as B
 
 
 @pytest.fixture
-def repeated(jobs,tmp_path):
+def repeated(jobs,tmp_path,request):
     j=jobs;base=datetime.now(timezone.utc)-timedelta(days=10);lookup={}
+    repeats=getattr(request,'param',18)
+    days_apart=hasattr(request,'param')
+    if days_apart:
+        base-=timedelta(days=repeats+2)
     for image in j.scenes.values():lookup[hashlib.sha256(image.tobytes()).hexdigest()]=j.passive.ocr.read(image)
     source,obs=j.passive.observations()[0]
-    for i in range(18):
+    for i in range(repeats):
         rng=np.random.default_rng(i)
         noise=Image.fromarray(rng.integers(0,256,(140,280,3),dtype=np.uint8))
         before=j.scenes['Home'].copy();before.paste(noise,(310,310))
@@ -44,14 +48,14 @@ def repeated(jobs,tmp_path):
         p.unlink();q.unlink()
     mark_human(j)
     for i,(node,o) in enumerate(j.passive.observations()):
-        o.created_at=(base+timedelta(minutes=i)).isoformat()
+        o.created_at=(base+(timedelta(days=i) if days_apart else timedelta(minutes=i))).isoformat()
         with j.store.transaction():j.store._conn.execute('UPDATE observations SET created_at=?,data=? WHERE id=?',(o.created_at,canonical(o.to_dict()),o.id))
     ocr=SimpleNamespace(read=lambda image:lookup.get(hashlib.sha256(image.tobytes()).hexdigest(),[]))
     j.passive.ocr=ocr;j.grounder.ocr=ocr
     model=FixtureModel();c=Controller(tmp_path,native=False,driver=j.driver,selector=model,auto_model=False)
     c.recording=False;c.grounder=j.grounder;c.passive.grounder=j.grounder;c.passive.ocr=ocr;c.machine.grounder=j.grounder
-    records=c.passive.observations();report=c.skills.run_chunk(records,max_items=32,seconds=120)
-    assert report['ready']==20,report
+    records=c.passive.observations();report=c.skills.run_chunk(records,max_items=max(32,repeats+2),seconds=120)
+    assert report['ready']==repeats+2,report
     Consolidator(c.store,c.knowledge,grounder=c.grounder,skill_learner=c.skills).run(tasks=c.skills.tasks(records))
     c.business.refresh()
     import os

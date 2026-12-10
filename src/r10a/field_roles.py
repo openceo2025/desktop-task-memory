@@ -3,7 +3,7 @@ import re
 import unicodedata
 from datetime import date
 
-VERSION='field-role-bindings-v1'
+VERSION='field-role-bindings-v2'
 ALIASES={
     'start_time':('出勤時刻','出勤時間','始業時刻','始業','出勤','clock in','start time','start'),
     'end_time':('退勤時刻','退勤時間','終業時刻','終業','退勤','clock out','end time','end'),
@@ -27,10 +27,16 @@ def field_role(label):
 def typed_value(value,kind):
     text=normalize(value)
     if kind=='time':
-        match=re.fullmatch(r'(\d{1,2}):(\d{2})',text)
+        # Screen OCR can drop or misread the separator of a visible time
+        # (Japanese WinRT read "08:07" as "0807" and "09:11" as "09・11").
+        # Accept exactly hours and minutes; the digits themselves stay exact.
+        match=re.fullmatch(r'(\d{1,2}):(\d{2})|(\d{1,2})[;. ・·](\d{2})|(\d{2})(\d{2})',text)
+        if match:match=[None,*(group for group in match.groups() if group is not None)]
         if not match or int(match[1])>23 or int(match[2])>59:return None
         return '%02d:%02d'%(int(match[1]),int(match[2]))
     if kind=='date':
+        # The same OCR reads a date hyphen as a long vowel mark or dash.
+        text=re.sub('[ー−–]','-',text)
         match=re.fullmatch(r'(\d{4})(?:[-/](\d{1,2})[-/](\d{1,2})|年(\d{1,2})月(\d{1,2})日)',text)
         if not match:return None
         try:return date(int(match[1]),int(match[2] or match[4]),int(match[3] or match[5])).isoformat()
@@ -64,6 +70,8 @@ def request_assignments(text,labels=()):
         start,end=match.span('value')
         if raw[0] in '「『"':value=raw[1:-1];start+=1;end-=1
         kind=infer_type(role,value);canonical=typed_value(value,kind)
+        # OCR separator tolerance is for screen reads only; a request stays literal.
+        if kind=='time' and not re.fullmatch(r'\d{1,2}[:：]\d{2}',value):canonical=None
         if role in seen or canonical is None:raise ValueError('入力欄の役割・型・値が曖昧です。')
         seen.add(role)
         result.append({'role':role,'value_type':kind,'value':value,'canonical_value':canonical,

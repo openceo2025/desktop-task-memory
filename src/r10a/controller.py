@@ -24,7 +24,7 @@ from .model import LocalSelector,LocalModelServer,Candidate,DEFAULT_URL,GPUUnava
 from .learning import EdgeLearner
 from .voice import VoiceListener
 from .clipboard import ClipboardWatch
-from .embedding import LocalEmbedder,EmbeddingServer
+from .embedding import LocalEmbedder,EmbeddingServer,background_threads
 from .semantic import SemanticIndex
 from .interaction import Demonstrations, Intent, classify, transcript_quality, legacy_message_view
 from .passive import PassiveMemory
@@ -34,6 +34,22 @@ from .readiness import readiness
 def _learning_ready(model):
     """Learning that can wait uses the local LLM only when it is not on the CPU."""
     return model.get('status')=='ready' and model.get('device')!='cpu'
+
+
+# Unchanged execution results are looked at again after this many seconds.
+EXECUTION_REVIEW_SECONDS=600.
+
+
+def speech_timeline_item(event):
+    """A history entry for speech kept with the screen seen as it began, so
+    teaching by voice alone shows up beside the operations."""
+    payload=event.get('payload') or {}
+    timing=payload.get('timing') or {}
+    frames=[f for f in timing.get('frames') or [] if f.get('path')]
+    if not frames:return None
+    return {'id':event['id'],'time':event['created_at'],'kind':'speech_screen','image_path':frames[0]['path'],
+            'label':'話した時の画面','screens':len(frames),'wav_path':payload.get('path'),
+            'duration':timing.get('duration')}
 
 
 class _WaitForGPU:
@@ -53,7 +69,9 @@ class _WaitForGPU:
 
 
 class Controller:
-    def __init__(self,data_dir,native=True,driver=None,selector=None,auto_model=True):
+    def __init__(self,data_dir,native=True,driver=None,selector=None,auto_model=True,nightly_preview=False,
+                 nightly_publish=False):
+        self.nightly_preview=nightly_preview
         self.data_dir = Path(data_dir).resolve(); self.data_dir.mkdir(parents=True,exist_ok=True)
         self.store = Store(self.data_dir/'memory.sqlite3')
         self.native = native
@@ -119,6 +137,9 @@ class Controller:
         from .business import BusinessMemory
         from .knowledge_store import KnowledgeStore
         self.knowledge=KnowledgeStore(self.data_dir/'knowledge.sqlite3')
+        self.nightly_publish=(nightly_publish or self.preferences.get('nightly_publish') is True
+                              or bool(self.knowledge.nightly_verification(self.knowledge.active_revision())))
+        self._nightly_day=None
         from .skill_induction import SkillLearner
         self.skills=SkillLearner(self.passive,self.knowledge,self.selector)
         self.skill_learning_status=self.knowledge.learning_state('skill_status') or {}
@@ -142,12 +163,20 @@ class Controller:
                 'message':f'未完了の仕事が{len(unfinished)}件あります。同じ依頼文、または実行の再開から結果を確認できます。操作は自動送信しません。',
                 'actions':latest['run']['metrics']['actions'],'started_at':time.monotonic()}
         self._dream_lock=threading.Lock()
+        self._recording_transition=threading.RLock()
         self._organization_owner=None
+        self._organization_checkpoint_at=0.
         self._idle_learning_signature=None
         self._idle_learning_retry_at=0.
         self.semantic_state={'status':'checking' if auto_model else 'off','detail':'EmbeddingGemma 2 / 共通768次元'}
         self.semantic_queue=queue.Queue(maxsize=512)
         self.semantic_pending=set()
+        self._semantic_scan_at=0.
+        self._semantic_purpose_cache=(0.,None,{})
+        # When speech last started (the person is present while talking).
+        self._speech_activity_at=0.
+        self._execution_review_marker=None
+        self._execution_review_at=0.
         self.index_revision=0
         self.auto_model = auto_model
         from .emergency import EmergencyPanel
@@ -164,19 +193,27 @@ class Controller:
         except (OSError,ValueError): self.recording_session={}
         if self.recording_session.get('state') in ('recording','waiting','organizing'):
             self.recording_session.update(state='interrupted',detail='前回の記録・整理は終了前にアプリが閉じられました。')
+            self._save_recording()
         self.recording=bool(self.preferences.get('record_on_start',False)) or (not native and not self.recording_session)
         if not self.recording:
             self.mode='recording_finished'
             self.status='「記録を開始」で新しい記録を始められます。'
+            if self.nightly_publish or self.recording_session.get('nightly_publication'):
+                self._sync_nightly_recording()
         self._model_probe_lock = threading.Lock()
         self.voice = None
         self.latest_frame_path = None
+        # The live preview is made only while a window shows it (set by the UI).
+        self.preview_wanted = False
+        self._input_seen = {}                 # what _watch_input has already recorded about the input hooks
+        self._input_watch = threading.Lock()  # the preview loop and the end of a recording both look
         self.enrich_queue = queue.Queue(maxsize=256)
         from .awake_teaching import AwakeTeaching
         self.teaching=AwakeTeaching(self)
         self.observer = ObservationService(self.store,self.driver,lambda:self.enabled and (self.recording or self.teaching.active) and not self.rem_active and not self.done.is_set(),
                                            self._recorded,self._status,self._recording_diagnostic)
         self.observer.record_external_inputs=bool(self.preferences.get('record_remote_input',False))
+        self.observer.speech_wanted=lambda:bool(self.microphone)
         self.machine = GraphMachine(self.store,self.driver,self.grounder,self.selector,self._event,self._approve_node,
                                     lambda:self.approval_mode,self._execution_allowed,
                                     presentation=self._present)
@@ -195,6 +232,9 @@ class Controller:
             payload = event['payload']
             if event['kind'] in ('entry_choice','choice'):
                 choices[event['session_id']]=payload.get('candidates',[])
+            if event['kind']=='voice_original':
+                item=speech_timeline_item(event)
+                if item:self.timeline.append(item)
             if event['kind'] in ('observed','action_result','feedback','dream','recording_boundary','recording_gap','recording_error','entry_unresolved'):
                 if event['kind']=='action_result':
                     payload={**payload,'candidates':payload.get('candidates',choices.get(event['session_id'],[]))}
@@ -412,22 +452,53 @@ class Controller:
 
     def _semantic_text(self,node,purposes=None):
         purposes=self._purpose_map() if purposes is None else purposes
-        return ' '.join([*dict.fromkeys(purposes.get(node.id,[])),node.metadata.get('task_label',''),
-                         node.label,node.primitive.value,node.metadata.get('context','')])
+        return self._index_text(purposes.get(node.id,[]),node.metadata.get('task_label',''),
+                                node.label,node.primitive.value,node.metadata.get('context',''))
 
-    def _index_status(self,enqueue=False):
+    @staticmethod
+    def _index_text(purposes, task, label, primitive, context):
+        return ' '.join([*dict.fromkeys(purposes),task or '',label or '',primitive,context or ''])
+
+    def _stable_text(self,node):
+        """The text joined to an observation's picture: what the operation is,
+        without the explanations organization keeps revising. The picture view
+        is the costly one and is embedded once; revised explanations go to
+        the cheap text view only."""
+        return self._index_text([],node.metadata.get('task_label',''),node.label,node.primitive.value,
+                                node.metadata.get('context',''))
+
+    def _semantic_views(self):
+        """(node, observation) -> [has a picture view, texts of its text views]."""
         known={}
         for record in self.semantic.records():
-            key=(record['node_id'],record['observation_id'],record['text'])
-            known.setdefault(key,set()).add(bool(record['image_sha256']))
+            entry=known.setdefault((record['node_id'],record['observation_id']),[False,set()])
+            if record['image_sha256']:entry[0]=True
+            else:entry[1].add(record['text'])
+        return known
+
+    def _observation_views(self,node_id,observation_id):
+        records=[r for r in self.semantic.records(node_id) if r['observation_id']==observation_id]
+        return (any(r['image_sha256'] for r in records),{r['text'] for r in records if not r['image_sha256']})
+
+    def _index_status(self,enqueue=False):
+        # Complete: one picture view (embedded once, whatever text it was
+        # joined to then) and a text view of the current explanation.
+        known=self._semantic_views()
         total=complete=0
         purposes=self._purpose_map()
-        for node in self.store.list_nodes():
-            text=self._semantic_text(node,purposes)
-            for obs in self.store.observations(node.id):
-                total+=1
-                if known.get((node.id,obs.id,text))=={False,True}: complete+=1
-                elif enqueue: self._queue_semantic(node.id,obs.id)
+        with self.store._lock:
+            rows=self.store._conn.execute("""
+                SELECT n.id,o.id,n.primitive,json_extract(n.data,'$.metadata.task_label'),
+                       json_extract(n.data,'$.label'),json_extract(n.data,'$.metadata.context')
+                FROM observations o JOIN node_observations m ON m.observation_id=o.id
+                JOIN nodes n ON n.id=m.node_id WHERE o.deleted_at IS NULL AND n.merged_into IS NULL
+                ORDER BY o.created_at DESC,o.id DESC""").fetchall()
+        for nid,oid,primitive,task,label,context in rows:
+            text=self._index_text(purposes.get(nid,[]),task,label,primitive,context)
+            total+=1
+            views=known.get((nid,oid))
+            if views and views[0] and text in views[1]: complete+=1
+            elif enqueue and not self.semantic_queue.full(): self._queue_semantic(nid,oid)
         return {'total_observations':total,'indexed_observations':complete,'pending_observations':total-complete,
                 'queued':self.semantic_queue.qsize(),'last_error':self.semantic_state.get('last_error')}
 
@@ -437,7 +508,11 @@ class Controller:
             try:
                 try: self.embedder.health()
                 except Exception:
-                    self.embedding_server=EmbeddingServer(self.data_dir/'embedding')
+                    # Beside the person's work: few threads, below normal
+                    # priority (see background_threads), never spinning.
+                    threads=self.preferences.get('embedding_threads')
+                    self.embedding_server=EmbeddingServer(self.data_dir/'embedding',background=True,
+                        threads=int(threads) if isinstance(threads,int) and threads>0 else background_threads())
                     self.semantic_state={'status':'starting','detail':'EmbeddingGemma 2を読み込んでいます。'}
                     self.embedding_server.start()
                     self.embedder.url=self.embedding_server.url
@@ -456,43 +531,103 @@ class Controller:
                 self.store.log_event('model_readiness',{'name':'semantic',**self.semantic_state});return
         return True
 
+    # Embedding a screen is background work. It waits until the PC has been
+    # left alone this long (longer while recording: a pause in the work is
+    # not a break), so the person's own work keeps the processor.
+    SEMANTIC_IDLE_SECONDS=60.
+    SEMANTIC_RECORDING_IDLE_SECONDS=300.
+    SEMANTIC_RESCAN_SECONDS=120.
+    # A whole screen is embedded at most this size, like the retrospective's
+    # screen views: a 640-pixel side costs about a fifth of a full-HD view.
+    WHOLE_SCREEN_VIEW=(640,640)
+
+    def idle_seconds(self):
+        """Seconds since the person last used this PC: an input R10 accepted,
+        speech it heard, or any input Windows saw in this session, injected
+        remote-control input included (activity.py). Nothing is recorded."""
+        own=time.monotonic()-max(self.last_activity,self.observer.latest_input_at or 0.,self._speech_activity_at)
+        if not self.native:return own
+        from .activity import system_idle_seconds
+        system=system_idle_seconds()
+        return own if system is None else min(own,system)
+
+    def _presence_marker(self):
+        """Changes whenever the person touches the PC or starts speaking."""
+        from .activity import last_input_tick
+        return (last_input_tick() if self.native else None,self._speech_activity_at,self.observer.accepted_inputs)
+
+    def _semantic_idle(self):
+        if not self.enabled or self.running or self.done.is_set():return False
+        wait=self.SEMANTIC_RECORDING_IDLE_SECONDS if self.recording else self.SEMANTIC_IDLE_SECONDS
+        return self.idle_seconds()>=float(self.preferences.get('semantic_idle_seconds',wait))
+
+    def _semantic_image(self,obs):
+        """An observation's picture for its view: the target crop as recorded,
+        or the whole screen reduced to WHOLE_SCREEN_VIEW."""
+        with Image.open(obs.crop_path or obs.screenshot_path) as source:
+            image=source.convert('RGB')
+        if not obs.crop_path:image.thumbnail(self.WHOLE_SCREEN_VIEW)
+        return image
+
+    def _semantic_purposes(self):
+        """The purpose map for a run of index items, read again after a minute
+        or a revision change instead of once per item."""
+        at,revision,purposes=self._semantic_purpose_cache
+        if revision!=self.index_revision or time.monotonic()-at>60:
+            purposes=self._purpose_map()
+            self._semantic_purpose_cache=(time.monotonic(),self.index_revision,purposes)
+        return purposes
+
     def _semantic_loop(self):
         if not self._prepare_semantic():return
-        last_scan=0
         while not self.done.is_set():
-            if not self.enabled or self.running:
-                self.done.wait(.2); continue
-            if time.monotonic()-last_scan>15:
+            if not self._semantic_idle():
+                self.done.wait(1.); continue
+            if self.semantic_queue.empty() and time.monotonic()>=self._semantic_scan_at:
+                self._semantic_scan_at=time.monotonic()+self.SEMANTIC_RESCAN_SECONDS
+                self._semantic_purpose_cache=(0.,None,{})
                 self._index_status(enqueue=True)
-                last_scan=time.monotonic()
-            try: generation,node_id,obs_id=self.semantic_queue.get(timeout=.3)
+            try: item=self.semantic_queue.get(timeout=1.)
             except queue.Empty: continue
-            try:
-                if generation!=self.index_revision or not self.enabled: continue
-                node=self.store.get_node(node_id)
-                if node.merged_into: continue
-                observations=self.store.observations(node.id)
-                obs=next((o for o in observations if o.id==obs_id),observations[-1] if observations else None)
-                if not obs: continue
-                image=Image.open(obs.crop_path or obs.screenshot_path).convert('RGB')
-                text=self._semantic_text(node)
-                self.semantic.index_views(node.id,text,image,observation_id=obs.id,
-                                    should_commit=lambda:self.enabled and generation==self.index_revision and not self.done.is_set())
-            except InterruptedError: pass
-            except Exception as exc:
-                if not self.done.is_set() and self.enabled and generation==self.index_revision:
-                    self.semantic_state['last_error']=str(exc)
-                    self.store.log_event('semantic_error',{'node_id':node_id,'observation_id':obs_id,'error':str(exc)})
+            try: self._index_observation(*item)
             finally:
-                with self.lock: self.semantic_pending.discard((generation,node_id,obs_id))
+                with self.lock: self.semantic_pending.discard(item)
                 self.semantic_queue.task_done()
+
+    def _index_observation(self,generation,node_id,obs_id):
+        """Embed what an observation still lacks: its picture view once, and
+        a text view of its current explanation."""
+        try:
+            if generation!=self.index_revision or not self.enabled: return
+            node=self.store.get_node(node_id)
+            if node.merged_into: return
+            observations=self.store.observations(node.id)
+            obs=next((o for o in observations if o.id==obs_id),observations[-1] if observations else None)
+            if not obs: return
+            def commit():
+                return self.enabled and generation==self.index_revision and not self.done.is_set()
+            has_picture,texts=self._observation_views(node.id,obs.id)
+            if not has_picture:
+                self.semantic.index(node.id,self._stable_text(node),self._semantic_image(obs),obs.id,commit)
+            text=self._index_text(self._semantic_purposes().get(node.id,[]),node.metadata.get('task_label',''),
+                                  node.label,node.primitive.value,node.metadata.get('context',''))
+            if text not in texts:
+                self.semantic.index(node.id,text,None,obs.id,commit)
+        except InterruptedError: pass
+        except Exception as exc:
+            if not self.done.is_set() and self.enabled and generation==self.index_revision:
+                self.semantic_state['last_error']=str(exc)
+                self.store.log_event('semantic_error',{'node_id':node_id,'observation_id':obs_id,'error':str(exc)})
 
     def _semantic_candidates(self,goal,image=None,limit=9,allowed_ids=None):
         nodes=self.store.list_nodes()
         active=[o.id for n in nodes for o in self.store.observations(n.id)]
         purposes=self._purpose_map()
+        # A picture view is embedded once; a revised explanation retires only
+        # the text views of the old one.
         return self.semantic.search(text=goal,image=image,limit=limit,allowed_ids=allowed_ids if allowed_ids is not None else [n.id for n in nodes],allowed_observations=active,
-                                    allowed_texts_by_node={n.id:{self._semantic_text(n,purposes)} for n in nodes})
+                                    allowed_texts_by_node={n.id:{self._semantic_text(n,purposes)} for n in nodes},
+                                    pictures_any_text=True)
 
     def _enrich_loop(self):
         while not self.done.is_set():
@@ -516,30 +651,75 @@ class Controller:
             except Exception as exc:
                 self._status(f'操作は保存しました。文字ラベルの取得: {exc}')
 
+    def _watch_input(self):
+        """Record what happened to the input hooks since the last look.
+
+        Every helper process that ended is recorded, with how it ended, even
+        when it was started again within the half second between two looks.
+        Any other error is recorded once each time it appears.
+        """
+        hook=self.observer.hook
+        if not hook:return
+        with self._input_watch:self._note_input(hook,self._input_seen)
+
+    def _note_input(self,hook,seen):
+        if seen.get('hook') is not hook:
+            seen.clear();seen['hook']=hook
+        ended=getattr(hook,'helper_endings',0)
+        if ended>seen.get('ended',0):
+            codes=getattr(hook,'helper_exit_codes',None) or [None]
+            self._recording_diagnostic('recording_error',{'reason':'input_helper_ended','count':ended-seen.get('ended',0),
+                'exit_code':codes[-1],'mode':getattr(hook,'mode',None),
+                'error':'入力の受け口が終了しました（自動で起動し直します）。'})
+        seen['ended']=ended
+        error=hook.error
+        if error and error!=seen.get('error') and error!=getattr(hook,'ENDED',None):
+            prefix=getattr(hook,'NOT_RESTARTED',None)
+            failed=bool(prefix) and error.startswith(prefix)
+            self._recording_diagnostic('recording_error',{'reason':'input_hook_restart_failed' if failed else 'hook_callback_failed',
+                                                          'error':error})
+        if error!=getattr(hook,'ENDED',None):seen['error']=error
+        # Since when a recording has had no input, also for hooks that do not say so themselves.
+        if self.enabled and self.recording and self.input_health()['receiving'] is False:
+            seen.setdefault('down_at',time.monotonic())
+        else:seen.pop('down_at',None)
+
+    def input_health(self):
+        """Whether input reaches R10 now, for the screen and the health records."""
+        hook=self.observer.hook
+        if not hook:return {'receiving':None,'down_for':0.}
+        if hasattr(hook,'receiving'):
+            receiving=hook.receiving()
+        else:
+            receiving=bool(hook.ready.is_set() and hook.thread and hook.thread.is_alive())
+        since=getattr(hook,'down_since',None) or (self._input_seen.get('down_at') if self._input_seen.get('hook') is hook else None)
+        return {'receiving':receiving,'down_for':round(time.monotonic()-since,1) if since is not None and not receiving else 0.}
+
     def _preview_loop(self):
-        last_hook_error=None
         last_heartbeat=0.
+        shown=None
         while not self.done.wait(.5):
-            hook=self.observer.hook
-            if hook and hook.error and hook.error!=last_hook_error:
-                last_hook_error=hook.error
-                self._recording_diagnostic('recording_error',{'reason':'hook_callback_failed','error':hook.error})
+            self._watch_input()
             if not self.enabled or not self.recording: continue
             if time.monotonic()-last_heartbeat>=10:
                 last_heartbeat=time.monotonic()
                 self.store.log_event('recording_health',self.recording_health())
+            # Made only while a window shows it, and only for a new screen: a
+            # still screen is one shared image (ObservationService.frames).
+            if not self.preview_wanted:continue
             with self.observer.frame_lock:
                 latest = self.observer.latest
                 generation = self.observer.generation
-            image = latest.copy() if latest else None
-            if image:
-                try:
-                    # Alternating names keep the UI cache honest and prevent partial reads.
-                    target = self.data_dir/f'preview-{generation}-{int(time.monotonic()*2)%2}.png'
-                    temp = target.with_suffix('.tmp.png'); image.thumbnail((960,600)); image.save(temp); temp.replace(target)
-                    with self.lock:
-                        if self.enabled and generation == self.observer.generation: self.latest_frame_path = str(target)
-                except OSError: pass
+            if latest is None or (shown is not None and shown[0] is latest and shown[1]==generation):continue
+            image = latest.copy()
+            try:
+                # Alternating names keep the UI cache honest and prevent partial reads.
+                target = self.data_dir/f'preview-{generation}-{int(time.monotonic()*2)%2}.png'
+                temp = target.with_suffix('.tmp.png'); image.thumbnail((960,600)); image.save(temp,compress_level=1); temp.replace(target)
+                shown=(latest,generation)
+                with self.lock:
+                    if self.enabled and generation == self.observer.generation: self.latest_frame_path = str(target)
+            except OSError: pass
 
     def set_own_window(self,hwnd):
         self.own_hwnd = hwnd
@@ -612,6 +792,13 @@ class Controller:
 
     def set_observing(self,enabled):
         """Legacy recording switch; new callers use set_enabled/start_recording."""
+        if enabled:
+            with self._recording_transition:
+                return self._set_observing(True)
+        # Revocation must never wait for the last result frame or a hook start.
+        return self._set_observing(False)
+
+    def _set_observing(self,enabled):
         if self.rem_active and enabled:
             self.status='REM練習を終了してから記録を再開してください。';return
         if not enabled:
@@ -635,7 +822,7 @@ class Controller:
             if not self.storage_available():
                 self.recording=False;self.mode='recording_finished'
                 self.status='保存容量の上限です。記憶の整理で容量を削減するか上限を変更してください。';return
-            if self.recording_session.get('state')=='organizing':
+            if self._organization_owner is not None or self.recording_session.get('state')=='organizing':
                 self.status='整理中です。中断する場合は完全オフにしてください。'; return
             if self.enabled and self.recording and self.recording_session.get('state')=='recording': return
             if self.native:
@@ -655,8 +842,7 @@ class Controller:
                     return
             self.observer.reset('observation_resumed')
             self.enabled=True; self.recording=True; self.observer.accepting=True
-            self._new_recording(); self.mode='observing'; self._status('記録を開始しました。終了するときは「記録を終了して整理」を押してください。')
-            if self.native: self.observer.first_look()
+            self._new_recording(); self.mode='observing'; self._status('記録を開始しました。終了するときは「記録を終了して保存」を押してください。')
             if self.native and self.listen_wanted: self.set_microphone(True)
 
     def set_approval(self,enabled):
@@ -679,9 +865,21 @@ class Controller:
 
     def _save_recording(self):
         with self.lock:
-            temp=self.recording_path.with_suffix('.tmp')
-            temp.write_text(json.dumps(self.recording_session,ensure_ascii=False,indent=2),encoding='utf-8')
-            temp.replace(self.recording_path)
+            temp=self.recording_path.with_name(f'.recording-{uuid4().hex}.tmp')
+            try:
+                temp.write_text(json.dumps(self.recording_session,ensure_ascii=False,indent=2),encoding='utf-8')
+                # A concurrent Windows reader or scanner can briefly deny replacement.
+                # Keep the previous complete receipt visible until the new one is committed.
+                for delay in (.02,.04,.08,.16,.32,0):
+                    try:
+                        temp.replace(self.recording_path)
+                        return
+                    except PermissionError as exc:
+                        if not delay or getattr(exc,'winerror',None) not in (5,32,33):
+                            raise
+                        time.sleep(delay)
+            finally:
+                temp.unlink(missing_ok=True)
 
     def _new_recording(self):
         self.organization = {}
@@ -701,6 +899,7 @@ class Controller:
         mark=getattr(self,'_cpu_mark',None);self._cpu_mark=now
         cpu=round(100*(now[0]-mark[0])/(now[1]-mark[1]),1) if mark and now[1]>mark[1] else None
         return {'session_id':self.recording_session.get('id'),'process_cpu_percent':cpu,
+                'input':self.input_health(),
                 'physical_inputs':max(0,current.get('physical',0)-baseline.get('physical',0)),
                 'accepted_inputs':max(0,self.observer.accepted_inputs-self.recording_session.get('accepted_baseline',0)),
                 'external_inputs':max(0,current.get('injected',0)-baseline.get('injected',0)),
@@ -735,6 +934,26 @@ class Controller:
     def _organization_stage(self, stage, detail):
         if self.organization.get('state') == 'running':
             self._organization_progress(stage, detail)
+            self._checkpoint_organization(stage)
+
+    def _checkpoint_organization(self, stage=None, *, final=False):
+        """Save the last measured work, including a partially completed phase."""
+        if self._organization_owner != threading.get_ident():
+            return
+        now=time.monotonic()
+        if stage is None and not final and now-self._organization_checkpoint_at < 5:
+            return
+        with self.lock:
+            checkpoint=self.recording_session.get('organization_checkpoint')
+            if checkpoint is None:
+                return
+            elapsed=max(0.,now-self._organization_checkpoint_at)
+            phases=checkpoint['seconds']
+            prior=checkpoint['stage']
+            phases[prior]=phases.get(prior,0.)+elapsed
+            checkpoint['stage']=stage or prior
+            self._organization_checkpoint_at=now
+            self._save_recording()
 
     def _organization_result(self):
         from .recording_report import recording_detail,teaching_notice
@@ -750,60 +969,96 @@ class Controller:
         if teaching:detail=teaching+'\n\n'+detail
         self._organization_progress('result', detail, state)
 
-    def finish_recording(self):
+    def save_recording(self):
+        """Stop input, drain accepted events and commit a receipt without offline learning."""
+        with self._recording_transition:
+            return self._save_accepted_inputs()
+
+    def _save_accepted_inputs(self):
         if not self.enabled or self.running or self.done.is_set(): return {'state':'skipped','reason':'off_or_running'}
+        if not self.recording:
+            return dict(self.recording_session)
         self._organization_progress('saving', '記録した操作と最後の画面を保存しています。')
-        if self.recording:
-            try:
-                ended=self.observer.finish_recording()
-            except Exception as exc:
-                self._organization_progress('result', '記録の終了処理に失敗しました: '+str(exc), 'failed')
-                raise
-            self.store.log_event('recording_health',self.recording_health())
-            with self.lock:
-                if not self.enabled or self.done.is_set(): return dict(self.recording_session)
-                self.recording=False
-            self.demonstrations.end('recording_finished')
-            self.observer.reset('recording_finished')
-            self.latest_frame_path=None; self.focus=None; self.target=None
-            if self.voice: self.voice.stop()
-            self.microphone=False
-            with self.lock:
-                if not self.enabled or self.done.is_set(): return dict(self.recording_session)
-                self.recording_session.update(state='waiting',ended_at=utcnow(),
-                    missing_result_images=ended['missing_result_images'],detail='記録を保存しました。整理待ちです。')
-                self._save_recording()
-        if not self.recording_session.get('observation_ids'):
-            self.recording_session.update(state='empty',pending=False,detail='今回保存した操作は0件です。今回の操作の整理は行いません。')
-            self._save_recording(); self._organization_result(); return dict(self.recording_session)
+        try:
+            ended=self.observer.finish_recording()
+        except Exception as exc:
+            self._organization_progress('result', '記録の終了処理に失敗しました: '+str(exc), 'failed')
+            raise
+        self._watch_input()
+        health=self.recording_health()
+        self.store.log_event('recording_health',health)
+        # Time in this recording during which no input could arrive.
+        down=max(0.,(health['hook'].get('down_seconds') or 0.)
+                 -(self.recording_session.get('hook_baseline',{}).get('down_seconds') or 0.))
+        with self.lock:
+            if not self.enabled or self.done.is_set(): return dict(self.recording_session)
+            self.recording=False
+        self.demonstrations.end('recording_finished')
+        self.observer.reset('recording_finished')
+        self.latest_frame_path=None; self.focus=None; self.target=None
+        if self.voice: self.voice.stop()
+        self.microphone=False
+        with self.lock:
+            if not self.enabled or self.done.is_set(): return dict(self.recording_session)
+            saved=len(self.recording_session.get('observation_ids',[]))
+            self.recording_session.update(state='saved' if saved else 'empty',ended_at=utcnow(),pending=bool(saved),
+                missing_result_images=ended['missing_result_images'],
+                **({'input_down_seconds':round(down,1)} if down>=.05 else {}),
+                detail=(f'今回の{saved}操作を保存しました。Codexから保存した記録を参照できます。全履歴からの手順整理は後で行えます。'
+                        if saved else '今回保存した操作は0件です。今回の操作の整理は行いません。'))
+            self.mode='recording_finished'
+            self._save_recording()
+            receipt=dict(self.recording_session)
+            self.store.log_event('recording_session_result',receipt)
+            self._organization_result()
+            self._status(self.organization['detail'])
+            return receipt
+
+    def finish_recording(self):
+        """Compatibility entry for clients explicitly requesting save and full organization."""
         return self.organize_recording()
 
-    def organize_recording(self):
+    def organize_recording(self, *, saved_session_id=None):
         from .recording_report import recording_detail
         if not self.enabled or self.running or self.done.is_set(): return {'state':'skipped','reason':'off_or_running'}
-        if self.recording: return self.finish_recording()
-        if not self.recording_session.get('observation_ids'):
-            self.recording_session.update(state='empty',pending=False,detail='今回保存した操作は0件です。今回の操作の整理は行いません。')
-            self._save_recording(); self._organization_result(); return dict(self.recording_session)
-        with self.lock:
+        if self.recording:
+            if saved_session_id is not None:return {'state':'skipped','reason':'new_recording'}
+            receipt=self.save_recording()
+            if receipt.get('state')!='saved':return receipt
+            saved_session_id=receipt['id']
+        if self.nightly_preview or self.nightly_publish:
+            return self._run_nightly()
+        with self._recording_transition, self.lock:
+            if self.recording or saved_session_id is not None and (self.recording_session.get('id')!=saved_session_id
+                    or self.recording_session.get('state')!='saved'):
+                return {'state':'skipped','reason':'new_recording'}
             if self._organization_owner is not None:
                 return {'state':'waiting','reason':'organization_already_requested'}
+            if not self.enabled or self.done.is_set():return dict(self.recording_session)
+            if not self.recording_session.get('observation_ids'):
+                self.recording_session.update(state='empty',pending=False,detail='今回保存した操作は0件です。今回の操作の整理は行いません。')
+                self._save_recording(); self._organization_result(); return dict(self.recording_session)
+            self._organization_checkpoint_at=time.monotonic()
+            self.recording_session.update(state='organizing',target_observations=self.store.counts()['observations'],
+                pending=True,detail='保存済みの全操作（過去分を含む）を整理しています。',
+                organization_checkpoint={'stage':'waiting','seconds':{}})
+            self.recording_session.pop('report',None)
+            self._save_recording()
+            self.mode='organizing'
+            self._organization_progress('waiting', '保存済みの操作を整理する準備をしています。過去の記録も照合します。')
+            started = time.perf_counter()
+            token=(self.epoch,self.index_revision,self.recording_session['id'])
             self._organization_owner=threading.get_ident()
-        self.recording_session.update(state='organizing',target_observations=self.store.counts()['observations'],
-                                      pending=True,detail='保存済みの全操作（過去分を含む）を整理しています。')
-        self._save_recording()
-        self.mode='organizing'
-        self._organization_progress('waiting', '保存済みの操作を整理する準備をしています。過去の記録も照合します。')
-        started = time.perf_counter()
-        token=(self.epoch,self.index_revision,self.recording_session['id'])
         def active():
             if not self.enabled or self.done.is_set() or token!=(self.epoch,self.index_revision,self.recording_session.get('id')):
                 raise InterruptedError('整理を中断しました。')
+            self._checkpoint_organization()
         try:
             report=self.dream()
             active()
             from .recording_report import audit_click_images
             auditing = time.perf_counter()
+            self._organization_stage('image_audit','今回のクリックに操作前・対象・結果の画像があるか確認しています。')
             click_evidence=audit_click_images(self.passive,self.recording_session['observation_ids'],active)
             timings = {**report.get('timings',{}),
                        'image_audit':time.perf_counter()-auditing,
@@ -840,7 +1095,7 @@ class Controller:
                     self.recording_session['pending']=True
                     if state=='complete':
                         self.recording_session.update(state='deferred',deferral_kind='knowledge',
-                            detail=f'手順の知識を保存しました。画像の検証が{knowledge_pending}件残っています。操作のない間に自動で続けます。')
+                            detail=f'手順の知識を保存しました。画像の検証が{knowledge_pending}件残っています。PCを使っていない間に少しずつ続けます。')
                 self._save_recording()
         except InterruptedError:
             with self.lock:
@@ -849,12 +1104,16 @@ class Controller:
         except Exception as exc:
             self.recording_session.update(state='failed',pending=True,detail='整理に失敗しました: '+str(exc))
         finally:
-            with self.lock:self._organization_owner=None
-        self._save_recording()
-        self.store.log_event('recording_session_result',dict(self.recording_session))
-        if self.enabled: self.mode='recording_finished'
-        self._organization_result()
-        return dict(self.recording_session)
+            try:
+                with self.lock:
+                    self._checkpoint_organization(final=True)
+                    receipt=dict(self.recording_session)
+                    self.store.log_event('recording_session_result',receipt)
+                    if self.enabled: self.mode='recording_finished'
+                    self._organization_result()
+            finally:
+                self._organization_owner=None
+        return receipt
 
     def set_microphone(self,enabled):
         self.listen_wanted=bool(enabled)
@@ -870,7 +1129,7 @@ class Controller:
             if self.voice is None:
                 self.voice=VoiceListener(self.selector,self._voice_message,self._status,
                                          include_timing=True,on_rejected=self._voice_rejected,
-                                         context_provider=self._speech_context,on_speech=self._rem_speech_started,
+                                         context_provider=self._speech_context,on_speech=self._speech_started,
                                          on_segment=self._voice_segment,ready=self._asr_ready)
             self.voice.start(); self.microphone=True
             self._status('音声を聞いています。話した説明も記録します。' if self._asr_ready() else
@@ -937,9 +1196,12 @@ class Controller:
                 'clock_id':self.demonstrations.clock_id,'saved_at':time.time(),'attempts':0}
         with self._voice_lock:
             self.voice_pending.append(record);self._save_voice_pending()
-        self.store.log_event('voice_original',{'path':str(path),'transcript':'','timing':timing,
+        event=self.store.log_event('voice_original',{'path':str(path),'transcript':'','timing':timing,
                              'quality':['pending_transcription'],'clock_id':self.demonstrations.clock_id},
                              session_id=self.session['id'])
+        item=speech_timeline_item(event)
+        if item:
+            with self.lock:self.timeline.append(item)
         self._bind_speech(timing)
         return record
 
@@ -1029,6 +1291,14 @@ class Controller:
             self.store.log_event('voice_original',{'path':str(path),'transcript':text,
                                 'timing':timing or {},'quality':quality or []},session_id=self.session['id'])
         return str(path) if path else None
+
+    def _speech_started(self):
+        """Speech began (audio thread): the person is present, and the screen
+        they talk about is looked at now. Teaching by voice alone, in a call
+        say, has no click or key to trigger a look."""
+        self._speech_activity_at=time.monotonic()
+        if self.enabled and self.microphone:self.observer.request_speech_look()
+        self._rem_speech_started()
 
     def _rem_speech_started(self):
         if self.rem_active and self.running:
@@ -2022,6 +2292,8 @@ class Controller:
     def _refresh_knowledge(self,cancel=lambda:None,index_semantics=False,locked=False):
         """One owner for derived consolidation; never merge/delete source nodes."""
         from .consolidation import Consolidator
+        if self.nightly_publish:
+            return {**self.knowledge_status,'business':self.business.refresh(cancel,index_semantics=False)}
         if not locked:
             while not self._dream_lock.acquire(timeout=.05):cancel()
         try:
@@ -2031,8 +2303,9 @@ class Controller:
             # source-verified endpoints instead of requiring fresh OCR to
             # rediscover the same meaning from compact rectangular evidence.
             from .knowledge_query import load_active
-            prior=load_active(self.knowledge,self.passive,cancel)['tasks'] if self.knowledge.active_revision() else {}
             self._organization_stage('source', '画面と操作の記録を読み込み、手順の候補を取り出しています。')
+            ready_version=self.knowledge.ready_skill_version()
+            prior=load_active(self.knowledge,self.passive,cancel)['tasks'] if self.knowledge.active_revision() else {}
             self.business.refresh(cancel,index_semantics=False,source_only=True)
             def endpoint(task):
                 return (task['goal'].get('kind'),tuple(task['completion'].get('source_observation_ids',[])) or task['goal']['id'])
@@ -2066,6 +2339,7 @@ class Controller:
             report['counts']={**report.get('counts',{}),
                 **{key:len(document.get(key,[])) for key in ('abstractions','claims','physical_fields')}}
             self.knowledge_status=report
+            self.knowledge.learning_state('published_skill_examples', {'version':ready_version})
             session=self.recording_session
             if session.get('state') in ('complete','deferred'):
                 remaining=report.get('holdout',{}).get('deferred',0)
@@ -2143,7 +2417,17 @@ class Controller:
                 self.knowledge.learning_state('skill_scan',{'cursor':self.skill_learning_status['source_cursor']})
             elif cursor:
                 self.knowledge.learning_state('skill_scan',{'cursor':None})
-            if self.skill_learning_status['processed'] and self.skill_learning_status['ready']:
+            if self.nightly_publish:
+                document=self.knowledge.read_revision()
+                if document and document.get('abstractions'):
+                    self.skill_learning_status['jobs']=self.skills.learn_jobs(document,active)
+                return
+            if getattr(self,'recording_session',{}).get('state')=='saved':
+                # The small learning batch is durable. Leave whole-history
+                # publication to the requested or scheduled organization pass.
+                return
+            published=self.knowledge.learning_state('published_skill_examples') or {}
+            if self.knowledge.ready_skill_version()!=published.get('version',''):
                 self._refresh_knowledge(active,index_semantics=self.semantic_state.get('status')=='ready',locked=True)
             document=self.knowledge.read_revision()
             from .skill_effects import SUBJECT_GUARD_VERSION
@@ -2193,15 +2477,31 @@ class Controller:
         # Evidence correction does not wait for GPU/SLM availability. Execute
         # it only between runs; the journal also excludes another live owner.
         if (getattr(self,'_organization_owner',None) is not None or self.running or not self.enabled or self.rem_active or
-                not self.preferences.get('learn_skills',True) or
-                not self._dream_lock.acquire(blocking=False)):return
+                not self.preferences.get('learn_skills',True)):return
+        # Reading the whole published revision every five seconds kept a core
+        # busy for nothing: review when a run left new results or the
+        # revision or the embedding endpoint changed, else every ten minutes.
+        try:
+            with self.business.lock:
+                latest=self.business.db.execute('SELECT max(id) FROM business_checkpoint_events').fetchone()[0]
+            marker=(self.knowledge.active_revision(),latest,self.semantic_state.get('status'))
+        except Exception:
+            marker=None
+        if (marker is not None and marker==getattr(self,'_execution_review_marker',None)
+                and time.monotonic()-getattr(self,'_execution_review_at',0.)<EXECUTION_REVIEW_SECONDS):return
+        if not self._dream_lock.acquire(blocking=False):return
         epoch=self.epoch
         def active():
             if self.running or self.rem_active or not self.enabled or self.done.is_set() or self.epoch!=epoch:
                 raise InterruptedError('実行結果の見直しを保留しました。')
         try:
             from .hypothesis_feedback import review_execution_results
-            report=review_execution_results(self.business,self.knowledge,active)
+            nightly_publish=getattr(self,'nightly_publish',False)
+            report=review_execution_results(self.business,self.knowledge,active,publish=not nightly_publish)
+            self._execution_review_marker,self._execution_review_at=marker,time.monotonic()
+            if nightly_publish:
+                self.execution_feedback_status=report
+                return
             if report['changed']:
                 self.business.refresh(active,index_semantics=False)
                 self.store.log_event('execution_hypotheses_revised',report)
@@ -2233,6 +2533,8 @@ class Controller:
                 'revisions':self.knowledge.revisions(),'document':document}
 
     def dream(self):
+        if self.nightly_publish:
+            return self._run_nightly()
         if not self.enabled or self.running or self.rem_active:
             self._status('実行を止めてから記憶を整理してください。')
             return {'state':'skipped','reason':'off_or_running'}
@@ -2243,6 +2545,7 @@ class Controller:
             if not self._dream_lock.acquire(blocking=False):
                 self._organization_stage('waiting','背景の整理処理が終わるのを待っています。記録は保存済みです。')
                 while not self._dream_lock.acquire(timeout=.05):
+                    self._checkpoint_organization()
                     if (not self.enabled or self.running or self.done.is_set() or
                             self.epoch!=epoch or self.index_revision!=revision):
                         raise InterruptedError('整理の待機を中断しました。保存済みの操作は残っています。')
@@ -2253,6 +2556,7 @@ class Controller:
         self.observer.reset()
         def active():
             if self.epoch!=epoch or self.index_revision!=revision or self.done.is_set():raise InterruptedError('記憶整理を停止しました。')
+            self._checkpoint_organization()
         try:
             active()
             report={'mode':'derived_knowledge','replay_performed':False,'effectiveness_verified':False,
@@ -2280,7 +2584,7 @@ class Controller:
             self.observer.reset()
             if self.enabled and self.epoch==epoch and self.index_revision==revision and not self.done.is_set(): self.recording=was_recording
             self._dream_lock.release()
-        self._index_status(enqueue=True)
+        report['pending_index_observations']=self._index_status(enqueue=True)['pending_observations']
         meanings=report.get('retrospective',{})
         linked=sum(g.get('state')=='linked' for g in meanings.get('groups',[]))
         pending=sum(g.get('state')!='linked' for g in meanings.get('groups',[]))
@@ -2464,18 +2768,140 @@ class Controller:
             self._organization_progress('result',str(exc),'failed');raise
         finally:self._dream_lock.release()
 
+    def _night_pass_complete(self, report):
+        """Read the legacy organizer's receipt, including work queued for later."""
+        if not isinstance(report,dict) or report.get('mode')!='derived_knowledge':
+            return False
+        knowledge=report.get('knowledge',{})
+        revision=knowledge.get('revision_id')
+        meanings=report.get('retrospective',{})
+        business=report.get('business',{})
+        if (not revision or not knowledge.get('holdout',{}).get('complete')
+                or meanings.get('state')!='complete' or any(g.get('state')!='linked' for g in meanings.get('groups',[]))
+                or report.get('pending_index_observations')!=0 or business.get('knowledge_revision')!=revision
+                or business.get('diagnostics') or business.get('semantic_indexed')!=business.get('tasks')):
+            return False
+        counts=knowledge.get('counts',{})
+        if counts.get('abstractions') or counts.get('claims'):
+            indexed=self.knowledge.learning_state('concept_index') or {}
+            if indexed.get('state')!='ready' or indexed.get('revision_id')!=revision:
+                return False
+        return revision==self.knowledge.active_revision()
+
+    def _sync_nightly_recording(self):
+        """Only mark the last recording when its saved operations were covered."""
+        with self.lock:
+            session = self.recording_session
+            prior = session.get('nightly_publication')
+            ids = set(session.get('observation_ids',[]))
+            if self.recording or not ids or (session.get('state')!='saved' and not prior):
+                return
+            with self.knowledge.lock:
+                head = list(self.knowledge.publication_head())
+                proof = self.knowledge.nightly_verification(head[0])
+                cold = self.knowledge.read_cold_manifest(head[0]) if proof else None
+                observed = (cold or {}).get('inputs',{}).get('rows',{}).get('observations',{})
+                if head != list(self.knowledge.publication_head()):
+                    return
+            if ids <= observed.keys():
+                session.update(state='complete',pending=False,nightly_publication=head,
+                               finished_at=utcnow(),pending_knowledge_observations=0,
+                               detail='今回の保存済み操作を含む手順と検索索引を公開しました。')
+            elif prior:
+                session.pop('nightly_publication')
+                session.update(state='saved',pending=True,detail='現在の公開版で今回の記録は整理待ちです。')
+            else:
+                return
+            self._save_recording()
+
+    def _run_nightly(self, *, scheduled=False, readers=None, seconds=None):
+        from .nightly import prepare_verification_copy
+
+        token = self.epoch,self.index_revision
+
+        def cancel():
+            if (self.done.is_set() or not self.enabled or self.recording or self.running
+                    or self.rem_active or (self.epoch,self.index_revision)!=token):
+                raise InterruptedError('夜間整理の検証を中断しました。')
+
+        if self.recording:
+            return {'state': 'waiting', 'reason': 'recording'}
+        if not self._dream_lock.acquire(blocking=False):
+            return {'state':'waiting','reason':'organization_already_requested'}
+        try:
+            self._organization_progress('waiting','記録の締め時点を確定し、手順と索引を照合しています。')
+            arguments={'scheduled':scheduled,'cancel':cancel,'wall':lambda:datetime.now(timezone.utc)}
+            hour=int(self.preferences.get('dream_hour',3))
+            if self.nightly_preview:
+                report=prepare_verification_copy(self.knowledge,self.store.path,hour,**arguments)
+            else:
+                from .nightly_memory import publish_verification_copy
+                report=publish_verification_copy(self.knowledge,self.store.path,hour,
+                    embedder=self.embedder,ocr=self.ocr,start_embedding=self.auto_model,
+                    learn_explanations=self.preferences.get('learn_explanations',True),
+                    voice_selector=self.selector,voice_device=lambda:self.model.get('device')
+                    if self.model.get('status')=='ready' else None,readers=readers,seconds=seconds,**arguments)
+                if report['state']=='complete' and report['publication']==list(self.knowledge.publication_head()):
+                    document=self.knowledge.read_revision()
+                    self.knowledge_status={**document['report'],'revision_id':document['revision_id']}
+                    self._sync_nightly_recording()
+        except BaseException:
+            self._organization_progress('result','記憶の整理は未完了です。','failed')
+            raise
+        finally:
+            self._dream_lock.release()
+        labels = {'complete':'整理した手順と768次元索引を公開しました。',
+                  'waiting':'他の処理が終わってから、記憶の整理を再試行します。',
+                  'prepared': '夜間整理の候補と検証結果を保存しました。',
+                  'expired': '夜間整理の時間予算に達しました。',
+                  'stale': '公開版または整理の設定が変わり、候補を更新できませんでした。',
+                  'interrupted': '夜間整理を中断しました。次回は保存済みの工程から再開します。'}
+        if report['state'] in labels:
+            detail = labels[report['state']]
+            self._organization_progress('result', detail, report['state'])
+            self._status(detail)
+        return report
+
     def _night_loop(self):
-        """Nightly offline consolidation; real trials are individually opted in."""
+        """Run offline maintenance within the configured idle hour."""
+        retry_at=0.
         while not self.done.wait(20):
-            if self.explanation_learning_due():self._learn_idle_explanations()
             now=datetime.now(timezone(timedelta(hours=9)))
-            if not self.night_due(now): continue
+            if not (self.nightly_preview or self.nightly_publish) and self.explanation_learning_due():
+                self._learn_idle_explanations()
+            if time.monotonic()<retry_at or not self.night_due(now): continue
             day=now.date().isoformat()
-            self.preferences['last_dream_date']=day
-            self.preferences_path.write_text(json.dumps(self.preferences,ensure_ascii=False,indent=2),encoding='utf-8')
+            delay = 600
             try:
-                self.dream()
+                if self.nightly_preview or self.nightly_publish:
+                    result=self._run_nightly(scheduled=True)
+                    if result.get('reason')=='source_changed_during_capture':
+                        delay = 20
+                    if result.get('state') in ('complete','prepared','expired','stale'):self._nightly_day=day
+                    continue
+                if self.recording_session.get('state')=='saved' and not self.recording:
+                    session_id=self.recording_session['id']
+                    receipt=self.organize_recording(saved_session_id=session_id)
+                    if (receipt.get('id')!=session_id or receipt.get('state')!='complete'
+                            or receipt.get('pending') is not False):
+                        continue
+                    report=receipt.get('report')
+                else:
+                    report=self.dream()
+                if not self._night_pass_complete(report):continue
+                settings={**self.preferences,'last_dream_date':day}
+                temporary=self.preferences_path.with_name(f'.night-{uuid4().hex}.tmp')
+                try:
+                    temporary.write_text(json.dumps(settings,ensure_ascii=False,indent=2),encoding='utf-8')
+                    temporary.replace(self.preferences_path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+                self.preferences['last_dream_date']=day
             except Exception as exc: self._status(f'夜間整理: {exc}')
+            finally:
+                # An unavailable model, busy worker, or interrupted pass must
+                # not trigger full-history work on every 20-second poll.
+                retry_at=time.monotonic()+delay
 
     def _explanation_signature(self):
         from .retrospective import revision
@@ -2484,14 +2910,19 @@ class Controller:
                 self.semantic_state.get('status')=='ready',
                 self._learning_model_generation if self._learning_model_ready() else None)
 
+    # A pass that leaves work (images still to verify, an endpoint not ready)
+    # continues after this long of the PC left alone, not every 20 seconds.
+    IDLE_LEARNING_RETRY_SECONDS=300.
+
     def explanation_learning_due(self):
-        # Any accepted input, moves included: a hand on the mouse is activity.
-        latest_input=self.observer.latest_input_at or 0.
+        # Any input, moves and other programs' remote input included: a hand
+        # on the mouse anywhere on this PC is activity (idle_seconds).
         eligible=(self.enabled and not self.running and not self.done.is_set()
                 and not self.rem_active
+                and self.recording_session.get('state')!='saved'
                 and self.preferences.get('learn_explanations',True)
                 and time.monotonic()>=self._idle_learning_retry_at
-                and time.monotonic()-max(self.last_activity,latest_input)>=max(30,float(self.preferences.get('explanation_idle_seconds',120))))
+                and self.idle_seconds()>=max(30,float(self.preferences.get('explanation_idle_seconds',120))))
         if not eligible:return False
         signature=self._explanation_signature()
         unfinished=bool(self.knowledge_status.get('holdout',{}).get('deferred'))
@@ -2501,14 +2932,14 @@ class Controller:
         """Learn derived meanings at idle; resume of human input revokes the pass."""
         if getattr(self,'_organization_owner',None) is not None or not self.explanation_learning_due() or not self._dream_lock.acquire(blocking=False):return
         epoch,revision,activity=self.epoch,self.index_revision,self.last_activity
-        input_marker=self.observer.accepted_inputs
+        presence=self._presence_marker()
         signature=self._explanation_signature()
         def active():
             if (not self.enabled or self.running or self.done.is_set() or self.epoch!=epoch
                     or self.index_revision!=revision or self.last_activity!=activity):
                 raise InterruptedError('観察・実行の再開で説明の整理を中断しました。')
-            if self.observer.accepted_inputs!=input_marker:
-                raise InterruptedError('新しい物理入力で説明の整理を中断しました。')
+            if self._presence_marker()!=presence:
+                raise InterruptedError('PCの操作・発話の再開で説明の整理を中断しました。')
         try:
             active()
             if not signature[2]:
@@ -2523,7 +2954,7 @@ class Controller:
             # the need to retry its explanations instead of accepting the pass.
             self._idle_learning_signature=None if report.get('state')=='deferred' and signature[2] and signature[3] is not None else signature
             if report['knowledge'].get('holdout',{}).get('deferred') or report.get('state')=='deferred':
-                self._idle_learning_retry_at=time.monotonic()+20
+                self._idle_learning_retry_at=time.monotonic()+self.IDLE_LEARNING_RETRY_SECONDS
             self.store.log_event('explanation_consolidation',report)
             if report.get('supported_links'):
                 self._index_status(enqueue=True)
@@ -2561,7 +2992,7 @@ class Controller:
                 remaining=session.get('pending_knowledge_observations',0)
                 if remaining:
                     session.update(state='deferred',deferral_kind='knowledge',
-                        detail=f'説明を整理しました。画像の検証が{remaining}件残っています。自動で続けます。')
+                        detail=f'説明を整理しました。画像の検証が{remaining}件残っています。PCを使っていない間に少しずつ続けます。')
                 else:
                     session.update(state='complete',detail='操作と説明の整理を保存しました。実機での再現は未検証です。')
                     session.pop('deferral_kind',None)
@@ -2577,8 +3008,9 @@ class Controller:
                 and not (self.execution_thread and self.execution_thread.is_alive())
                 and self.preferences.get('nightly',True)
                 and now.hour==int(self.preferences.get('dream_hour',3))
-                and self.preferences.get('last_dream_date')!=now.date().isoformat()
-                and time.monotonic()-self.last_activity>=600)
+                and ((self._nightly_day!=now.date().isoformat() and not self.recording)
+                     if self.nightly_publish else self.nightly_preview or self.preferences.get('last_dream_date')!=now.date().isoformat())
+                and self.idle_seconds()>=600)
 
     def restore(self,observation_id):
         if not self.enabled: return
@@ -2604,11 +3036,27 @@ class Controller:
                     'record_on_start':bool(self.preferences.get('record_on_start',False))}
         finally:self.lock.release()
 
-    def snapshot(self):
+    def display_snapshot(self):
+        return self.snapshot(embeddings=False,cached_index=True)
+
+    def _cached_index_status(self,max_age=60.):
+        """Index counts for the screen. They read every index row, the purpose
+        map and every observation, which grows with the memory; the screen
+        reads them again only after a write to the memory or index, or a
+        minute (explanations kept elsewhere), not on every refresh."""
+        marker=(self.store._conn.total_changes,self.semantic._db.total_changes,self.index_revision)
+        cached=getattr(self,'_index_status_cache',None)
+        if cached and cached[0]==marker and time.monotonic()-cached[1]<max_age:
+            return dict(cached[2],queued=self.semantic_queue.qsize(),last_error=self.semantic_state.get('last_error'))
+        status=self._index_status()
+        self._index_status_cache=(marker,time.monotonic(),status)
+        return status
+
+    def snapshot(self, *, embeddings=True, cached_index=False):
         from .route_learning import RouteLearner
         learned=RouteLearner.summary(Path(self.store.path).with_suffix('.route-learning.sqlite3'))
-        nodes=self.store.list_nodes(); edges=self.store.list_edges()
-        index_status=self._index_status()
+        nodes,edges,archived=self.store.graph_view(embeddings=embeddings)
+        index_status=self._cached_index_status() if cached_index else self._index_status()
         if self.recording_session.get('state')=='complete':
             pending_index=index_status['pending_observations']
             if self.recording_session.get('pending_index_observations')!=pending_index:
@@ -2616,14 +3064,12 @@ class Controller:
                     pending=bool(pending_index or self.recording_session.get('pending_explanations')
                                  or self.recording_session.get('pending_knowledge_observations')))
                 self._save_recording()
-        archived=[]
-        for node in nodes:
-            for obs in self.store.observations(node.id,include_deleted=True):
-                if obs.deleted_at: archived.append({'id':obs.id,'label':node.label,'image_path':obs.screenshot_path})
         with self.lock:
             hook=self.observer.hook
-            health={'status':'off' if not self.enabled or not self.recording else ('error' if hook and hook.error else ('ready' if hook and hook.ready.is_set() and hook.thread and hook.thread.is_alive() else 'unverified')),
-                    'detail':str(hook.error) if hook and hook.error else 'メインモニター / 物理入力。保存件数も確認してください。'}
+            receiving=self.input_health()['receiving']
+            health={'status':'off' if not self.enabled or not self.recording else ('error' if hook and (hook.error or not receiving) else ('ready' if receiving else 'unverified')),
+                    'detail':(str(hook.error) if hook and hook.error else '入力を記録できていません。入力の受け口を起動し直しています。'
+                              if hook and not receiving and self.enabled and self.recording else 'メインモニター / 物理入力。保存件数も確認してください。')}
             recording_health=self.recording_health()
             return {'mode':self.mode,'status':self.status,'observing':self.enabled,'recording':self.recording,
                     'rem':{'active':self.rem_active,'pointing':self.rem.pending_point,
@@ -2634,9 +3080,7 @@ class Controller:
                     'record_remote_input':self.observer.record_external_inputs,
                     'record_on_start':bool(self.preferences.get('record_on_start',False)),
                     'microphone':self.microphone,'voice':self._voice_view(),'clipboard':self._clipboard_view(),'model':dict(self.model),'counts':self.store.counts(),
-                     'nodes':[{**n.to_dict(),'observation_image':next((o.screenshot_path for o in reversed(self.store.observations(n.id))),None),
-                               'observation_after':next((o.raw_event['outcomes'][-1]['screenshot_path'] for o in reversed(self.store.observations(n.id)) if o.raw_event.get('outcomes')),None)} for n in nodes],
-                     'edges':[e.to_dict() for e in edges],
+                     'nodes':nodes,'edges':edges,
                     'timeline':list(self.timeline),'candidates':list(self.candidates),'session':json.loads(json.dumps(self.session)),
                     'pending':dict(self.pending) if self.pending else None,'latest_frame_path':self.latest_frame_path,
                     'focus':self.focus,'target':self.target,'archived_observations':archived,

@@ -58,6 +58,87 @@ def sources(store):
     return canonical([snap.nodes,snap.observations,snap.edges,snap.events])
 
 
+def test_candidate_from_recorder_is_invisible_until_published_through_mcp(tmp_path):
+    from r10a.embedding import MODEL_ID
+    from r10a.knowledge_mcp import KnowledgeMCP
+    from r10a.knowledge_reader import KnowledgeReader
+    from r10a.semantic import SemanticIndex
+
+    class FixedEmbedder:
+        model_id = MODEL_ID
+        dimension = 768
+
+        def encode(self, **kwargs):
+            return [1.] + [0.] * 767
+
+    raw_path = tmp_path/'memory.sqlite3'
+    knowledge_path = tmp_path/'knowledge.sqlite3'
+    with Store(raw_path) as raw:
+        node, obs = add(raw, tmp_path, 'submit')
+        raw.log_event('recording_boundary', {'reason': 'new_session'})
+        raw.log_event('dream', {'report': 'x' * 65536})
+    embedder = FixedEmbedder()
+    index = SemanticIndex(tmp_path/'semantic.sqlite3', embedder)
+    try:
+        index.index(node.id, '日報を確定する', observation_id=obs.id)
+    finally:
+        index.close()
+    originals = {p:hashlib.sha256(p.read_bytes()).digest()
+                 for p in (raw_path, tmp_path/'semantic.sqlite3')}
+    full = SourceSnapshot.from_source(raw_path)
+    bounded = SourceSnapshot.from_source(raw_path, boundaries_only=True)
+    assert bounded == SourceSnapshot.from_source(full, boundaries_only=True)
+    assert [e['kind'] for e in bounded.events] == ['recording_boundary']
+    assert bounded.manifest() == full.manifest()
+
+    task = {'id':'daily', 'family':'daily', 'label':'日報を確定する',
+            'goal':{'id':obs.id,'index':0}, 'source_observation_ids':[obs.id],
+            'entries':[{'observation_id':obs.id,'indices':[0]}],
+            'completion':{'text':'完了'}}
+    mcp = KnowledgeMCP(KnowledgeReader(tmp_path, embedder))
+
+    def call(name, **arguments):
+        return mcp.call(name, arguments)['structuredContent']
+
+    def search():
+        return call('r10_search_memory', query='日報')
+
+    knowledge = KnowledgeStore(knowledge_path)
+    try:
+        old = Consolidator(raw_path, knowledge).run()['revision_id']
+        base = knowledge.publication_head()
+        ticket = Consolidator(raw_path, knowledge).prepare(tasks=[task], base=base)
+        assert call('r10_knowledge_status')['knowledge_revision'] == old
+        assert search()['procedures'] == []
+    finally:
+        knowledge.close()
+
+    knowledge = KnowledgeStore(knowledge_path)
+    try:
+        proposed = knowledge.read_candidate(ticket)
+        assert proposed['revision_id'] != old
+        assert call('r10_knowledge_status')['knowledge_revision'] == old
+        knowledge.activate_candidate(ticket)
+        result = search()
+        assert result['retrieval']['dimension'] == 768
+        procedure = result['procedures'][0]
+        assert procedure['task_id'] == 'daily'
+        steps = call('r10_get_procedure', procedure_id=procedure['procedure_id'],
+                     entry_index=procedure['recommended_entry_index'], revision=proposed['revision_id'])
+        assert steps['steps'][0]['observation_id'] == obs.id
+        proof = call('r10_get_evidence', observation_id=obs.id, role='target', revision=proposed['revision_id'])
+        assert proof['historical']
+        with pytest.raises(ValueError, match='lost a published procedure'):
+            Consolidator(raw_path, knowledge).prepare(tasks=[])
+        assert knowledge.active_revision() == proposed['revision_id']
+        assert knowledge.pending_candidate() is None
+        with pytest.raises(ValueError, match='base changed'):
+            Consolidator(raw_path, knowledge).prepare(tasks=[task], base=base)
+    finally:
+        knowledge.close()
+    assert all(hashlib.sha256(p.read_bytes()).digest() == value for p, value in originals.items())
+
+
 def input_form(value='', *, field_y=80):
     """Distinct labels outside the recorder's actual 140 by 68 click crop."""
     screen=Image.new('RGB',(480,280),'#ececf0')

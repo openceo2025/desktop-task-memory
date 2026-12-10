@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from contextlib import closing
 from pathlib import Path
 import hashlib
 import json
@@ -9,6 +10,7 @@ import sqlite3
 
 
 KNOWLEDGE_VERSION = 'knowledge-v1'
+RECORDING_BOUNDARY_KINDS = ('recording_gap', 'recording_boundary', 'recording_error')
 
 
 def canonical(value):
@@ -36,32 +38,52 @@ class SourceSnapshot:
     events: tuple = ()
 
     @classmethod
-    def from_source(cls, source):
+    def from_source(cls, source, *, boundaries_only=False, cancel=lambda: None, timeout=5,
+                    snapshot_opened=lambda: None):
         if isinstance(source, cls):
+            if boundaries_only:
+                events = tuple(event for event in source.events if event['kind'] in RECORDING_BOUNDARY_KINDS)
+                return cls(source.nodes, source.observations, source.edges, events)
             return source
 
         def read(db):
+            def decode(table):
+                for data, in db.execute(f'SELECT data FROM {table} ORDER BY created_at,id'):
+                    cancel()
+                    yield json.loads(data)
+
             own_transaction = not db.in_transaction
             if own_transaction:
                 db.execute('BEGIN')
             try:
-                nodes = tuple(json.loads(r[0]) for r in db.execute('SELECT data FROM nodes ORDER BY created_at,id'))
-                observations = tuple(json.loads(r[0]) for r in db.execute('SELECT data FROM observations ORDER BY created_at,id'))
-                edges = tuple(json.loads(r[0]) for r in db.execute('SELECT data FROM edges ORDER BY created_at,id'))
-                events = tuple(dict(zip(('id','kind','payload','session_id','created_at'), r))
-                               for r in db.execute('SELECT id,kind,payload,session_id,created_at FROM events ORDER BY created_at,id'))
-                for event in events:
+                cancel()
+                db.execute('SELECT id FROM nodes LIMIT 1').fetchone()
+                snapshot_opened()
+                nodes = tuple(decode('nodes'))
+                observations = tuple(decode('observations'))
+                edges = tuple(decode('edges'))
+                event_query = 'SELECT id,kind,payload,session_id,created_at FROM events'
+                event_kinds = RECORDING_BOUNDARY_KINDS if boundaries_only else ()
+                if event_kinds:
+                    event_query += ' WHERE kind IN (?,?,?)'
+                events = []
+                for row in db.execute(event_query+' ORDER BY created_at,id', event_kinds):
+                    cancel()
+                    event = dict(zip(('id','kind','payload','session_id','created_at'), row))
                     event['payload'] = json.loads(event['payload'])
-                return cls(nodes, observations, edges, events)
+                    events.append(event)
+                return cls(nodes, observations, edges, tuple(events))
             finally:
                 if own_transaction:
                     db.rollback()  # Ends our read snapshot; never commits caller work.
 
+        if isinstance(source, sqlite3.Connection):
+            return read(source)
         if hasattr(source, '_conn') and hasattr(source, '_lock'):
             with source._lock:
                 return read(source._conn)
         path = Path(source).resolve()
-        with sqlite3.connect(path.as_uri()+'?mode=ro', uri=True) as db:
+        with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=timeout)) as db:
             return read(db)
 
     def active_records(self):
@@ -97,7 +119,7 @@ class SourceSnapshot:
     def manifest(self):
         return {'source_hash': digest({'nodes': self.nodes, 'observations': self.observations,
                                       'edges': self.edges, 'boundaries': tuple(e for e in self.events
-                                          if e['kind'] in ('recording_gap','recording_boundary','recording_error'))}),
+                                          if e['kind'] in RECORDING_BOUNDARY_KINDS)}),
                 'node_ids': [n['id'] for n in self.nodes],
                 'observation_ids': [o['id'] for o in self.observations],
                 'observations': len(self.observations), 'nodes': len(self.nodes),

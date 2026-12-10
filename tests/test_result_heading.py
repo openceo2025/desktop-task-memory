@@ -70,3 +70,4 @@ def test_dialog_title_with_different_words_requires_its_separate_navigation(land
     assert check(condition,image,grounder([nav,title]),window_rect=[0,0,1200,900])['matched']
     assert not check(condition,image,grounder([nav]),window_rect=[0,0,1200,900])['matched']
     assert not check(condition,image,grounder([title]),window_rect=[0,0,1200,900])['matched']
+

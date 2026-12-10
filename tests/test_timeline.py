@@ -80,6 +80,28 @@ def test_pages_and_a_time_window(worked):
             build_timeline(reader, zone=JST, **arguments)
 
 
+def test_recent_page_reads_only_window_and_checks_images_only_for_the_page(worked, monkeypatch):
+    reader = KnowledgeReader(worked)
+    # An unrelated historical node should never be decoded for this day's timeline.
+    with sqlite3.connect(worked / 'memory.sqlite3') as db:
+        db.execute("INSERT INTO nodes VALUES('unrelated','click_left','invalid',NULL,'2025-01-01')")
+        for state in ('saved', 'complete'):
+            receipt = {'id': 'one-session', 'ended_at': '2026-10-18T00:00:06Z',
+                       'state': state, 'observation_ids': ['o0', 'o1']}
+            db.execute("INSERT INTO events VALUES(?, 'recording_session_result', ?, 's', ?)",
+                       (state, json.dumps(receipt), '2026-10-18T00:00:0' + ('7' if state=='saved' else '8') + 'Z'))
+    monkeypatch.setattr(reader,'_snapshot',lambda: pytest.fail('full history loaded for a time window'))
+    paths = []
+    asset = reader._asset
+    def track(path):
+        paths.append(path)
+        return asset(path)
+    monkeypatch.setattr(reader,'_asset',track)
+    page = build_timeline(reader,'2026-10-18',start='09:00',end='09:01',limit=1,zone=JST)
+    assert len(paths) == 3 * sum(item['kind']=='operation' for item in page['items'])
+    assert page['recordings'] == [{'ended_at':'09:00:06','state':'complete','saved_operations':2}]
+
+
 def test_codex_gets_it_as_a_read_only_tool_and_typed_passwords_stay_hidden(worked):
     mcp = KnowledgeMCP(KnowledgeReader(worked))
     listed = {t['name']: t for t in mcp.dispatch({'id': 1, 'method': 'tools/list'})['result']['tools']}

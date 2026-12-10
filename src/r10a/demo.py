@@ -47,3 +47,4 @@ def seed_demo(store,folder):
         nodes.append(store.add_node(node,shot,crop_path,raw_event=raw))
         if index: store.add_edge(Edge(nodes[index-1].id,node.id))
     return nodes,[before,before,typed,after]
+

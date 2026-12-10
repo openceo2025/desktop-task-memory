@@ -13,10 +13,18 @@ import json
 
 from PIL import Image, ImageChops, ImageStat
 
-from .knowledge_schema import KNOWLEDGE_VERSION, SourceSnapshot, canonical, clone, digest
+from .grounding import Grounder
+from .knowledge_schema import KNOWLEDGE_VERSION, RECORDING_BOUNDARY_KINDS, SourceSnapshot, canonical, clone, digest
 
 
 PROCESSOR_VERSION = 'consolidation-v3'
+
+
+def procedure_identity(task):
+    """A procedure is stable when its recorded effect and anchor stay the same."""
+    family = task.get('family') or task['id']
+    anchor = task.get('goal',{}).get('id') or next(iter(task.get('source_observation_ids',[])),task['id'])
+    return 'procedure-'+digest([family,anchor])[:24]
 
 
 def _method(node, obs):
@@ -42,18 +50,21 @@ def _similar(first, second):
 
 class Consolidator:
     def __init__(self, source, knowledge_store, *, grounder=None, max_exemplars=5, max_holdout_groundings=24,
-                 skill_learner=None, physical_fields=None):
+                 skill_learner=None, physical_fields=None, asset_hash=None, holdout_progress=None):
         if max_exemplars < 1:
             raise ValueError('At least one representative is required')
         self.source, self.store = source, knowledge_store
         self.grounder, self.max_exemplars = grounder, max_exemplars
-        self.max_holdout_groundings=max(0,int(max_holdout_groundings))
+        self.max_holdout_groundings = (None if max_holdout_groundings is None
+                                       else max(0, int(max_holdout_groundings)))
+        self.holdout_progress = holdout_progress
         self._groundings=0
         self._features = {}
         self._file_hashes = {}
         self._field_evidence = {}
         self.skill_learner=skill_learner
         self.physical_fields=physical_fields
+        self.asset_hash=asset_hash
 
     @staticmethod
     def _scope(node, obs):
@@ -145,12 +156,21 @@ class Consolidator:
                     break
                 intervening.append(anchor['id'])
 
-    def _hash(self, path):
+    def _hash(self, path, cancel=lambda: None):
         if not path:
             return None
+        if self.asset_hash is not None:
+            return self.asset_hash(path)
         if path not in self._file_hashes:
             try:
-                self._file_hashes[path] = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+                checksum = hashlib.sha256()
+                with Path(path).open('rb') as source:
+                    for block in iter(lambda: source.read(1024 * 1024), b''):
+                        cancel()
+                        checksum.update(block)
+                self._file_hashes[path] = checksum.hexdigest()
+            except InterruptedError:
+                raise
             except OSError:
                 self._file_hashes[path] = None
         return self._file_hashes[path]
@@ -224,7 +244,7 @@ class Consolidator:
 
     @staticmethod
     def _boundary_index(snapshot):
-        rows=[e for e in snapshot.events if e['kind'] in ('recording_gap','recording_boundary','recording_error')]
+        rows=[e for e in snapshot.events if e['kind'] in RECORDING_BOUNDARY_KINDS]
         return (sorted(e['created_at'] for e in rows),
             {(e.get('payload',{}).get('left_observation_id'),e.get('payload',{}).get('right_observation_id')) for e in rows})
 
@@ -247,6 +267,8 @@ class Consolidator:
 
     def _groups(self, records, previous, cancel):
         buckets = defaultdict(list)
+        exact_nodes = {}
+        exact_images = {}
         old_families = {o['source_observation_id']:o['family_id'] for o in (previous or {}).get('occurrences',[])}
         groups = []
         for node,obs in records:
@@ -255,9 +277,23 @@ class Consolidator:
             # An unproven edit is evidence, but cannot become a replay family.
             if not _fixed_contract(node,obs):
                 key += '\n'+obs['id']
-            group = next((g for g in buckets[key] if self._same(g['records'][0],(node,obs))),None)
+            look = self._look(node,obs)
+            if look['field']:
+                group = next((g for g in buckets[key] if self._same(g['records'][0],(node,obs))),None)
+            else:
+                node_key = key,obs['node_id']
+                image_key = (key,look['crop_sha256'],look['image_sha256']) if look['crop_sha256'] else None
+                matches = (exact_nodes.get(node_key),exact_images.get(image_key))
+                group = min((item for item in matches if item is not None),key=lambda item:item['order'],default=None)
             if group is None:
-                group = {'records':[], 'key':key}; buckets[key].append(group); groups.append(group)
+                group = {'records':[], 'key':key,'order':len(groups)}
+                groups.append(group)
+                if look['field']:
+                    buckets[key].append(group)
+                else:
+                    exact_nodes[node_key] = group
+                    if image_key is not None:
+                        exact_images[image_key] = group
             group['records'].append((node,obs))
         used = set()
         for group in groups:
@@ -409,11 +445,13 @@ class Consolidator:
         if cached is not None:return cached
         # None means not evaluated yet. False is a completed negative result.
         # Cache hits must remain available after this pass exhausts its budget.
-        if self._groundings>=self.max_holdout_groundings:return None
+        if self.max_holdout_groundings is not None and self._groundings >= self.max_holdout_groundings:
+            return None
         try:
             cancel();self._groundings+=1
             with Image.open(reference['crop_path']) as patch, Image.open(target['screenshot_path']) as screen:
-                match = self.grounder.locate(screen.convert('RGB'),template=patch.convert('RGB'))
+                options = {'cancel':cancel} if isinstance(self.grounder,Grounder) else {}
+                match = self.grounder.locate(screen.convert('RGB'),template=patch.convert('RGB'),**options)
             found=False
             if match.ok:
                 x,y,w,h = rect
@@ -421,6 +459,8 @@ class Consolidator:
                 found=x <= px <= x+w and y <= py <= y+h
             cancel();self.store.cache_grounding(key,found)
             return found
+        except InterruptedError:
+            raise
         except (OSError,ValueError):
             self.store.cache_grounding(key,False)
             return False
@@ -429,6 +469,16 @@ class Consolidator:
         output, validation = [], {'kind':'offline_grounding','tests':0,'found':0,'restored':[],'deferred':0,
                                   'pending_observation_ids':[],
                                   'live_replay_performed':False,'verified_successes':0}
+        remaining_observations = sum(len(v['source_observation_ids']) for v in variants)
+
+        def progress(completed=0):
+            nonlocal remaining_observations
+            remaining_observations -= completed
+            if self.holdout_progress:
+                self.holdout_progress(holdout_remaining=remaining_observations + validation['deferred'],
+                                      holdout_groundings=self._groundings)
+
+        progress()
         for variant in variants:
             cancel()
             refs = [(record_map[i][0],record_map[i][1]) for i in variant['source_observation_ids']]
@@ -446,6 +496,7 @@ class Consolidator:
                 keep.append(selected[1]['id']);remaining.remove(selected)
             restored, protected, unresolved = set(), set(), set()
             if self.grounder is not None and len(usable) >= 2:
+                progress(len(refs) - len(usable))
                 # Tests are limited to the independent recorded screens, never
                 # generated images and never counted as action success.
                 for _,test in usable:
@@ -476,6 +527,9 @@ class Consolidator:
                         # Failed leave-one-out coverage means this unique view
                         # is needed, not that it is safe to forget it.
                         unresolved.add(test['id'])
+                    progress(1)
+            else:
+                progress(len(refs))
             validation['restored'].extend(sorted(restored))
             for node,obs in refs:
                 look = self._look(node,obs)
@@ -512,9 +566,7 @@ class Consolidator:
             occurrence_ids = list(dict.fromkeys(i for entry in entries for i in entry['occurrence_ids']))
             # Effect identity is stable across a new supporting recording; task
             # identity remains available for the existing business executor.
-            family = task.get('family') or task['id']
-            anchor = task.get('goal',{}).get('id') or next(iter(task.get('source_observation_ids',[])),task['id'])
-            stable = old.get(task['id']) or 'procedure-'+digest([family,anchor])[:24]
+            stable = old.get(task['id']) or procedure_identity(task)
             procedures.append({'id':stable,'task_id':task['id'],'task':clone(task),
                                'entries':entries,'occurrence_ids':occurrence_ids,
                                'source_observation_ids':task.get('source_observation_ids',[]),
@@ -525,7 +577,66 @@ class Consolidator:
 
     def run(self, cancel=lambda:None, *, tasks=(), purposes=None):
         cancel()
-        snapshot = SourceSnapshot.from_source(self.source)
+        base = self.store.publication_head()
+        previous = self.store.read_revision(base[0]) if base[0] is not None else None
+        document, report = self._build(previous, cancel, tasks, purposes)
+        if document is previous:
+            if self.store.publication_head() != base:
+                raise ValueError('Publication base changed during consolidation')
+            return {**report, 'revision_id': previous['revision_id'], 'changed': False}
+        return {**report, **self.store.publish(document, cancel, expected_head=base)}
+
+    def prepare(self, cancel=lambda:None, *, tasks=(), purposes=None, base=None):
+        """Build with the ordinary consolidation rules, leaving the result private.
+
+        A coordinator collecting tasks or other derived inputs separately must
+        capture and pass publication_head() before collecting those inputs.
+        The returned ticket identifies a durable candidate for indexing/audit.
+        """
+        cancel()
+        base = self.store.publication_head() if base is None else tuple(base)
+        document = self.build_candidate_document(base, cancel, tasks=tasks, purposes=purposes)
+        return self.store.stage_candidate(document, base, cancel)
+
+    def build_candidate_document(self, base, cancel=lambda:None, *, tasks=(), purposes=None,
+                                 check_existing_routes=True):
+        """Return the full source projection for choosing active and cold routes."""
+        cancel()
+        if self.store.publication_head() != tuple(base):
+            raise ValueError('Publication base changed before consolidation')
+        previous = self.store.read_revision(base[0]) if base[0] is not None else None
+        document, _ = self._build(previous, cancel, tasks, purposes)
+        if check_existing_routes and previous and document is not previous:
+            archived = self.store.read_cold_manifest(base[0]) if 'nightly_projection' in previous.get('settings', {}) else None
+            self._check_existing_routes(previous, document, cancel, archived)
+        return document
+
+    @staticmethod
+    def _check_existing_routes(previous, document, cancel, archived=None):
+        # At this stage the builder has no certified retirement or alias records.
+        # Every previously retrievable route must still have its witnessed order.
+        procedures = {p['id']: p for p in document['procedures']}
+        def check(procedure_id, task_id, entries):
+            cancel()
+            current = procedures.get(procedure_id)
+            if current is None or current['task_id'] != task_id:
+                raise ValueError('Nightly candidate lost a published procedure: '+procedure_id)
+            routes = {tuple(e['source_observation_ids']) for e in current['entries']}
+            if any(tuple(entry) not in routes for entry in entries):
+                raise ValueError('Nightly candidate lost a witnessed route: '+procedure_id)
+        for old in previous['procedures']:
+            check(old['id'], old['task_id'], (e['source_observation_ids'] for e in old['entries']))
+        for old in (archived or {}).get('archived_routes', []):
+            check(old['procedure_id'], old['task_id'], old['entries'])
+        concepts = {(c['level'], c['id']) for c in document.get('abstractions', [])}
+        for old in previous.get('abstractions', []):
+            cancel()
+            if (old['level'], old['id']) not in concepts:
+                raise ValueError('Nightly candidate lost a published abstraction: '+old['id'])
+
+    def _build(self, previous, cancel, tasks, purposes):
+        cancel()
+        snapshot = SourceSnapshot.from_source(self.source, boundaries_only=True)
         tasks = clone(list(tasks.values()) if isinstance(tasks,dict) else list(tasks))
         purposes = clone(purposes or {})
         self._features.clear();self._file_hashes.clear();self._field_evidence.clear()
@@ -538,12 +649,12 @@ class Consolidator:
             paths += [v.get('screenshot_path') for v in obs.get('raw_event',{}).get('outcomes',[])]
             for path in paths:
                 if path:
-                    assets[path] = self._hash(path)
+                    assets[path] = self._hash(path, cancel)
         def task_assets(value):
             if isinstance(value,dict):
                 for key,item in value.items():
                     if key in ('template','source_image','image','screenshot_path','crop_path') and isinstance(item,str) and item:
-                        cancel();assets[item]=self._hash(item)
+                        cancel();assets[item]=self._hash(item, cancel)
                     else:
                         task_assets(item)
             elif isinstance(value,list):
@@ -569,11 +680,10 @@ class Consolidator:
             settings['experience_rollups_hash']=digest(self.skill_learner.knowledge.experience_rollups())
             settings['physical_fields_hash']=digest(self.physical_fields)
         request_hash = digest({'source':manifest['source_hash'],'settings':settings,'tasks':tasks,'purposes':purposes})
-        previous = self.store.active_snapshot()
         if (previous and previous.get('request_hash') == request_hash
                 and previous.get('report',{}).get('holdout',{}).get('deferred',0)==0):
             cancel()
-            return {**previous['report'],'revision_id':previous['revision_id'],'changed':False}
+            return previous, previous['report']
         records = snapshot.active_records()
         self._infer_fields(records,snapshot,cancel)
         groups = self._groups(records,previous,cancel)
@@ -639,13 +749,13 @@ class Consolidator:
             document=project_reviews(document,self.store.execution_reviews())
             document=apply_rollups(document,self.store.experience_rollups())
         cancel()
-        return {**report,**self.store.publish(document,cancel)}
+        return document, report
 
     def reconcile(self, tasks=(), records=None, cancel=lambda:None, purposes=None):
         # records is accepted only to check the intake contract; source is still
         # captured transactionally from the authoritative recording store.
         if records is not None:
-            actual = [o['id'] for _,o in SourceSnapshot.from_source(self.source).active_records()]
+            actual = [o['id'] for _,o in SourceSnapshot.from_source(self.source, boundaries_only=True).active_records()]
             given = [getattr(o,'id',None) or o['id'] for _,o in records]
             if actual != given:
                 raise ValueError('Consolidation intake differs from source snapshot')

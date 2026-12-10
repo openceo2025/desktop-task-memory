@@ -11,7 +11,7 @@ from PIL import Image
 import numpy as np
 
 from .schema import Node,Edge
-from .passive import normalized,similarity,RoutePlan
+from .passive import normalized,similarity,RecordedPaths,RoutePlan
 
 
 def address_host(facts,window):
@@ -285,20 +285,27 @@ def gestures(memory,records,cancel):
     return result+keyboard_tab_moves(memory,records,cancel)
 
 
-def workflow_goals(memory,records,page_goals,cancel):
+def workflow_goals(memory,records,page_goals,cancel,recorded_paths=None):
+    if recorded_paths is None:
+        recorded_paths = RecordedPaths(memory, records, cancel)
     goals=[]
     for gesture in gestures(memory,records,cancel):
         start,end=gesture['start'],gesture['end'];gobs=records[end][1]
         options=[]
         for page in page_goals:
-            i=page['index'];pn,po=records[i];after=memory.after(records,i)
-            if not after or abs(po.raw_event.get('action_started_at',0)-gobs.raw_event.get('action_started_at',0))>45:continue
+            cancel()
+            i=page['index'];pn,po=records[i]
+            page_time = po.raw_event.get('action_started_at', 0)
+            gesture_time = gobs.raw_event.get('action_started_at', 0)
+            if not isinstance(page_time, (int, float)) or not isinstance(gesture_time, (int, float)):continue
+            if abs(page_time - gesture_time) > 45:continue
             if memory.window(pn,po)!=gesture['window']:continue
+            after=memory.after(records,i)
+            if not after:continue
             if address_host(memory.facts(after[1],cancel),gesture['window'])!=gesture['host']:continue
             if page['completion']['region'][1]<65:continue
             terminal=max(gesture.get('departure') or end,i)
-            supported=next((path for path,_ in memory.paths(records,terminal) if min(start,i) in path),None)
-            if not supported:continue
+            if not recorded_paths.connects(min(start,i),terminal):continue
             options.append(page)
         if not options:continue
         page=min(options,key=lambda g:abs(g['index']-end));terminal=max(gesture.get('departure') or end,page['index'])

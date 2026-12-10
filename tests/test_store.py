@@ -50,6 +50,23 @@ def test_failed_evidence_does_not_create_node(store, tmp_path):
     assert store.counts()["nodes"] == 0
 
 
+def test_graph_display_preserves_latest_visible_images_and_excludes_vectors(store, image_path, tmp_path):
+    node = store.add_node(click(embedding=[1, 0], embedding_model='test'), image_path)
+    first = store.observations(node.id)[0]
+    result = tmp_path/'result.png'
+    Image.new('RGB',(64,48),'green').save(result)
+    store.attach_outcome(first.id,result)
+    second = store.record_observation(node.id,result)
+    deleted = store.record_observation(node.id,image_path)
+    store.soft_delete_observation(deleted.id)
+    nodes, edges, archived = store.graph_view(embeddings=False)
+    assert 'embedding' not in nodes[0] and not edges
+    assert nodes[0]['observation_image'] == second.screenshot_path
+    assert nodes[0]['observation_after'] == store.get_observation(first.id).raw_event['outcomes'][-1]['screenshot_path']
+    assert [entry['id'] for entry in archived] == [deleted.id]
+    assert store.graph_view()[0][0]['embedding'] == [1,0]
+
+
 def test_transaction_rolls_back_graph_and_log(store, image_path):
     with pytest.raises(RuntimeError):
         with store.transaction():

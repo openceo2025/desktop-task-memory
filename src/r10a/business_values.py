@@ -19,6 +19,8 @@ def discover_variables(tasks,records,passive,cancel):
         # boundary. Variables are only executable if the chosen suffix uses it.
         indices=max(task['entries'],key=lambda e:len(e['indices']))['indices']
         texts=[records[i][0].args['text'].value for i in indices if records[i][0].primitive.value=='type_text']
+        if not texts:
+            continue
         pattern=' / '.join(task['effects'])
         for text in sorted(texts,key=len,reverse=True):
             if text:pattern=pattern.replace(text,'{value}')

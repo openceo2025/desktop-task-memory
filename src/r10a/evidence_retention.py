@@ -15,7 +15,7 @@ from PIL import Image
 from .knowledge_schema import digest,validate_document
 from .hypothesis_feedback import project_reviews
 
-VERSION='evidence-retention-v1'
+VERSION='evidence-retention-v2'
 REPRESENTATIVES=2
 
 
@@ -46,15 +46,60 @@ class EvidenceClasses:
             return {'pixels':self.image(value)}
         return value
 
-    def task(self,procedure,document):
+    @staticmethod
+    def index(document,cancel=lambda:None):
+        """Index this frozen revision once; comparisons below use witness links."""
+        occurrences={}
+        for row in document['occurrences']:
+            cancel()
+            occurrences[row['id']]=row
+        fields=defaultdict(list)
+        for index,field in enumerate(document.get('physical_fields',[])):
+            cancel()
+            for oid in _refs(field):
+                fields[oid].append(index)
+        return occurrences,fields
+
+    def fields(self,procedure,document,by_observation):
+        # Encode the *roles* of the evidence IDs relative to this procedure.
+        # A cross-procedure focus, input, commit or result has no local witness
+        # correspondence. Leave its entire procedure in the protected set.
+        positions={oid:i for i,oid in enumerate(procedure['source_observation_ids'])}
+        indices={i for oid in positions for i in by_observation.get(oid,())}
+        contracts=[]
+        for i in sorted(indices):
+            field=document['physical_fields'][i]
+            contract=self.shape(field)
+            for key in ('source_observation_ids','input_observation_ids','replay_observation_ids'):
+                if key in field:
+                    contract[key]=[positions[oid] for oid in field[key]]
+            for key in ('focus_observation_id','commit_observation_id'):
+                if key in field:
+                    contract[key]=positions[field[key]]
+            if 'value_provenance' in field:
+                provenance=contract['value_provenance']
+                provenance['observation_id']=positions[field['value_provenance']['observation_id']]
+                for key in ('recorded_at','captured_at'):
+                    provenance.pop(key,None)
+            contracts.append(digest(contract))
+        return sorted(contracts)
+
+    def task(self,procedure,document,*,index=None):
         task=procedure['task'];effect=task.get('effect_contract',{})
-        if not effect.get('context',{}).get('identified'):return None
-        occurrences={o['id']:o for o in document['occurrences']}
+        context=effect.get('context',{})
+        if (not context.get('identified') or context.get('subject_identity',{}).get('status')=='ambiguous'
+                or not procedure.get('entries') or not effect.get('postcondition') or not task.get('completion')
+                or not effect.get('witnessed_postcondition') or not effect.get('precondition_did_not_hold')):
+            return None
+        occurrences,fields=self.index(document,self.cancel) if index is None else index
         entries=[]
         try:
             for entry in procedure['entries']:
+                if not entry.get('occurrence_ids'):
+                    return None
                 sequence=[]
                 for oid in entry['occurrence_ids']:
+                    self.cancel()
                     o=occurrences[oid];n=o['node'];raw=o['observation']['raw_event']
                     sequence.append({'primitive':n['primitive'],'args':raw.get('args'),
                         'crop':o['observation'].get('crop_path'),'window':raw.get('window_rect'),
@@ -62,10 +107,14 @@ class EvidenceClasses:
                         'expected':n.get('expected'),'approval':n.get('requires_approval'),
                         'metadata':n.get('metadata',{}),'label':n.get('label',''),
                         'preconditions':n.get('metadata',{}).get('preconditions',[]),
-                        'physical_fields':n.get('metadata',{}).get('field_input_guard')})
+                        'physical_fields':n.get('metadata',{}).get('field_input_guard'),
+                        'scope':{k:raw[k] for k in ('actor','device','application','browser_host','account',
+                            'entity','context','brain','approval','result','error') if k in raw}})
                 entries.append(sequence)
             return digest(self.shape({'identity':effect.get('identity'),'context':effect['context'],
                 'actions':effect.get('action_contract'),'completion':task['completion'],
+                'postcondition':effect.get('postcondition'),'result_regions':effect.get('result_regions'),
+                'fields':self.fields(procedure,document,fields),
                 'variables':task.get('variables',[]),'entries':entries}))
         except (OSError,KeyError,ValueError):return None
 
@@ -73,36 +122,98 @@ class EvidenceClasses:
 def _refs(row):return set(row.get('source_observation_ids',[]))
 
 
+def _verified_run_class(review,checkpoint,task_classes):
+    """Only a fully witnessed, successful job may become a repeat count."""
+    if review.get('state')!='reviewed' or review.get('boundary_revisions'):
+        return None
+    calls=checkpoint.get('plan',{}).get('skill_calls',[])
+    if not calls:
+        return None
+    evidence={e['id']:e for e in review['evidence']}
+    stages=set()
+    witnesses=[]
+    for hypothesis in review['hypotheses']:
+        # Counterexamples, their resolutions and boundary changes are rare
+        # witnesses with their own provenance. Never turn them into a count.
+        kind=hypothesis['kind']
+        if hypothesis['status']!='supported' or kind not in ('realization_result','job_boundary'):
+            return None
+        index=hypothesis['stage_index']
+        if (not isinstance(index,int) or not 0<=index<len(calls) or
+                (kind=='realization_result' and calls[index].get('skill_id')!=hypothesis['concept_id'])):
+            return None
+        proofs=[]
+        for eid in hypothesis['evidence_ids']:
+            row=evidence.get(eid,{})
+            if kind=='realization_result':
+                expected_kind='verified_stage'
+                start=row.get('start',{})
+            else:
+                expected_kind='boundary_verified'
+                start=row.get('before',{})
+            result=row.get('result',{})
+            if (row.get('kind')!=expected_kind or row.get('provenance_kind')!='r10_local_journal'
+                    or row.get('run_id')!=review['run_id'] or row.get('stage_index')!=index
+                    or not start.get('pixels_sha256')
+                    or not result.get('pixels_sha256') or not _refs(row)):
+                return None
+            proofs.append((start['pixels_sha256'],result['pixels_sha256']))
+        if not proofs:
+            return None
+        if kind=='realization_result':
+            stages.add(index)
+        witnesses.append((index,kind,hypothesis['concept_id'],hypothesis.get('concept_version'),
+                          task_classes.get(hypothesis.get('task_id')) or hypothesis.get('task_contract'),
+                          hypothesis.get('values_identity'),hypothesis.get('window_rect'),proofs))
+    if stages!=set(range(len(calls))):
+        return None
+    plan=checkpoint['plan']
+    return digest([plan.get('skill_concept_id'),witnesses])
+
+
 def choose_reviews(reviews,checkpoints,task_classes,cutoff):
-    """Retain outcome diversity and every unresolved/uncertain execution."""
-    groups=defaultdict(list);keep=set();sensitive=set();latest={}
-    for r in sorted(reviews,key=lambda r:r['sequence']):
-        cp=checkpoints.get(r['run_id'])
+    groups=defaultdict(list)
+    keep=set()
+    classes={}
+    for review in sorted(reviews,key=lambda r:r['sequence']):
+        rid=review['run_id']
+        cp=checkpoints.get(rid)
         if (not cp or cp['run']['state']!='completed' or cp.get('owner')
-                or cp['run']['created_at']>=cutoff):keep.add(r['run_id']);continue
-        for h in r['hypotheses']:
-            latest[h['id']]=r['run_id']
-            if h['status']!='supported':sensitive.add(h['id'])
-            key=(h['concept_id'],h['kind'],h['status'],task_classes.get(h.get('task_id')) or h.get('task_contract'),
-                 h.get('values_identity'),digest(h.get('window_rect')))
-            # Actual counterexamples remain conditioned on the exact start.
-            if h['status']=='contradicted':key+=((h.get('start') or {}).get('pixels_sha256'),)
-            if h['kind']=='job_boundary':key+=(h['id'],)
-            elif h['status']=='unresolved':key+=(digest(h['text']),)
-            groups[key].append(r['run_id'])
-    for rows in groups.values():keep.update(rows[:1]+rows[-1:])
-    # Never resurrect an older counterexample by discarding its later resolver.
-    keep.update(latest[hid] for hid in sensitive if hid in latest)
-    return keep
+                or cp['run']['created_at']>=cutoff):
+            keep.add(rid)
+            continue
+        signature=_verified_run_class(review,cp,task_classes)
+        if signature is None:
+            keep.add(rid)
+        else:
+            classes[rid]=signature
+            groups[signature].append(rid)
+    for rows in groups.values():
+        keep.update((rows[0],rows[-1]))
+    return keep,classes
 
 
 def plan_evidence(document,records,knowledge,checkpoints,cutoff,extra_pins=(),cancel=lambda:None):
     document=deepcopy(document);classes=EvidenceClasses(cancel)
     procedures={p['id']:p for p in document['procedures']}
-    task_classes={p['task_id']:classes.task(p,document) for p in procedures.values()}
-    reviews=knowledge.execution_reviews();review_keep=choose_reviews(reviews,checkpoints,task_classes,cutoff)
+    index=classes.index(document,cancel)
+    task_classes={p['task_id']:classes.task(p,document,index=index) for p in procedures.values()}
+    reviews=knowledge.execution_reviews()
+    current_hashes={row['run_id']:row.get('input_hash') for row in reviews}
+    revised_runs=set()
+    pins=set(extra_pins)
+    for row in knowledge.execution_reviews(history=True):
+        cancel()
+        rid=row['run_id']
+        if rid not in current_hashes or row.get('input_hash')!=current_hashes[rid]:
+            revised_runs.add(rid)
+            for proof in row['evidence']:
+                pins.update(_refs(proof))
+    review_keep,review_classes=choose_reviews(
+        [row for row in reviews if row['run_id'] not in revised_runs],checkpoints,task_classes,cutoff)
+    review_keep.update(revised_runs)
     selected_reviews=[r for r in reviews if r['run_id'] in review_keep]
-    pins=set(extra_pins);keep=set();buckets=defaultdict(list)
+    keep=set();buckets=defaultdict(list)
     by_obs={o.id:o for _,o in records}
     owners=defaultdict(set)
     for c in document.get('abstractions',[]):
@@ -121,14 +232,18 @@ def plan_evidence(document,records,knowledge,checkpoints,cutoff,extra_pins=(),ca
             for support in candidate.get('child_support',{}).values():pins.update(support.get('source_observation_ids',[]))
     for r in selected_reviews:
         for e in r['evidence']:pins.update(e.get('source_observation_ids',[]))
+        if r['run_id'] not in review_classes:
+            pins.update(checkpoints.get(r['run_id'],{}).get('source_observation_ids',[]))
     for c in document.get('claims',[]):
         pins.update(c.get('counterexamples',[]));pins.update(c.get('support_observation_ids',[]))
         if c.get('provenance_kind')!='model_inferred':pins.update(c.get('source_observation_ids',[]))
     # Applied variable slots and their witnessed neighbours are distinct proof.
+    slot_families=set()
     for s in document.get('slots',[]):
         pins.update(s['source_observation_ids'])
-        for o in document['occurrences']:
-            if o['family_id']==s['family_id']:pins.add(o['source_observation_id'])
+        slot_families.add(s['family_id'])
+    if slot_families:
+        pins.update(o['source_observation_id'] for o in document['occurrences'] if o['family_id'] in slot_families)
     for p in procedures.values():
         sig=task_classes[p['task_id']]
         if any(children[sid]['execution_eligibility']!='grounded' for sid in owners[p['id']]):
@@ -169,13 +284,13 @@ def plan_evidence(document,records,knowledge,checkpoints,cutoff,extra_pins=(),ca
         if r['run_id'] in review_keep:continue
         cp=checkpoints[r['run_id']]
         owners=sorted({h['concept_id'] for h in r['hypotheses']})
-        rollups.append({'key':'executed-'+digest(owners),'kind':'execution_repeat','concept_ids':owners,
+        rollups.append({'key':'executed-'+review_classes[r['run_id']],'kind':'execution_repeat','concept_ids':owners,
             'count':1,'verified_display_results':sum(h['kind']=='realization_result' and h['status']=='supported' for h in r['hypotheses']),
             'first_at':cp['run']['created_at'],'last_at':cp['run']['created_at'],'execution_permission':False})
     return {'document':document,'drop_tasks':sorted(drop_tasks),'drop_observations':sorted(drop_obs),
         'kept_procedures':sorted(keep),'review_keep':sorted(review_keep),
-        'completed_review_keep':[rid for rid in review_keep if rid in checkpoints and checkpoints[rid]['run']['state']=='completed'
-                                 and checkpoints[rid]['run']['created_at']<cutoff],
+        'protected_observation_ids':sorted(pins),'review_snapshot_hash':_review_snapshot_hash(reviews),
+        'completed_review_keep':sorted(review_keep & review_classes.keys()),
         'drop_review_runs':[r['run_id'] for r in reviews if r['run_id'] not in review_keep],
         'rollups':rollups,'task_classes':task_classes,'image_hashes':len(classes.images)}
 
@@ -226,6 +341,138 @@ def project_evidence(plan,reviews):
     return doc
 
 
+def _review_snapshot_hash(reviews):
+    return digest(sorted((r['run_id'],r.get('input_hash'),digest(r)) for r in reviews))
+
+
+def project_nightly_evidence(plan,reviews,*,cancel=lambda:None,auxiliary_cutoff=None):
+    """Build one complete derived generation in memory from a frozen source.
+
+    Returns (active document, cold route manifest). Neither the physical
+    retention intent nor the cumulative rollup ledger is consumed or written.
+    The two outputs belong to the same generation and must publish together.
+    """
+    original=plan['document']
+    if original.get('settings',{}).get('nightly_projection'):
+        raise ValueError('Nightly projection requires the full source document')
+    manifest=original['source_manifest']
+    source_ids=manifest['observation_ids']
+    universe=set(source_ids)
+    if (not manifest.get('source_hash') or len(universe)!=len(source_ids)
+            or manifest['observations']!=len(source_ids)):
+        raise ValueError('Invalid source coverage for nightly projection')
+
+    procedures={p['id']:p for p in original['procedures']}
+    kept=set(plan['kept_procedures'])
+    if not kept<=procedures.keys():
+        raise ValueError('Unknown active procedure in nightly projection')
+    archived=procedures.keys()-kept
+    if {procedures[pid]['task_id'] for pid in archived}!=set(plan['drop_tasks']):
+        raise ValueError('Retired tasks do not match archived procedures')
+    owners=defaultdict(set)
+    for skill in original.get('abstractions',[]):
+        if skill['level']=='skill':
+            for pid in skill['procedure_ids']:
+                owners[pid].add(skill['id'])
+    def witness_key(pid):
+        return tuple(sorted(owners[pid])),plan['task_classes'].get(procedures[pid]['task_id'])
+    representatives=defaultdict(list)
+    for pid in sorted(kept):
+        key=witness_key(pid)
+        if len(representatives[key])<REPRESENTATIVES:
+            representatives[key].append(pid)
+
+    by_occurrence={o['id']:o['source_observation_id'] for o in original['occurrences']}
+    recorded={o['source_observation_id']:o['observation'].get('created_at','') for o in original['occurrences']}
+    fields_by_input = defaultdict(list)
+    for field in original.get('physical_fields',[]):
+        if field['input_observation_ids']:
+            fields_by_input[field['input_observation_ids'][0]].append(field)
+    cold_routes=[]
+    located=set()
+    for pid in sorted(archived):
+        cancel()
+        procedure=procedures[pid]
+        concept_ids,signature=key=witness_key(pid)
+        if not concept_ids or not signature or not representatives.get(key):
+            raise ValueError('Archived procedure has no matching witnessed representative')
+        ids=procedure['source_observation_ids']
+        local_ids=set(ids)
+        if not ids or not local_ids<=universe:
+            raise ValueError('Archived procedure lacks a known source')
+        entries=[]
+        for entry in procedure['entries']:
+            sequence=entry['source_observation_ids']
+            if (not sequence or not set(sequence)<=local_ids or
+                    sequence!=[by_occurrence.get(oid) for oid in entry['occurrence_ids']]):
+                raise ValueError('Archived entry differs from its witnessed sequence')
+            entries.append(list(sequence))
+        if not entries:
+            raise ValueError('Archived procedure has no witnessed entry')
+        located.update(local_ids)
+        fields = [field for oid in ids for field in fields_by_input.get(oid,())
+                  if set(field['input_observation_ids'])<=local_ids and set(field.get('replay_observation_ids',[]))<=local_ids]
+        cold_routes.append({'procedure_id':pid,'task_id':procedure['task_id'],
+            'concept_ids':list(concept_ids),'class_hash':signature,
+            'representative_procedure_ids':list(representatives[key]),
+            'observation_ids':list(ids),'entries':entries,
+            'recorded_at':recorded.get(entries[0][0],''),
+            'procedure':deepcopy(procedure), **({'physical_fields':deepcopy(fields)} if fields else {})})
+    drop=set(plan['drop_observations'])
+    if not drop<=located or not set(plan['protected_observation_ids'])<=universe-drop:
+        raise ValueError('Projection cannot account for retired or protected evidence')
+    auxiliary = []
+    archived_edges = []
+    if auxiliary_cutoff:
+        protected = set(plan['protected_observation_ids']) | located
+        for item in [*procedures.values(), *(r for table in ('abstractions','claims','physical_fields','relations','slots')
+                                            for r in original.get(table,[]))]:
+            protected.update(item.get('source_observation_ids',[]))
+        for row in original['occurrences']:
+            cancel()
+            obs = row['observation']
+            raw = obs.get('raw_event',{})
+            if (row['node']['primitive']=='move' and obs['id'] not in protected
+                    and not row.get('purposes') and not obs.get('retention') and not raw.get('important')
+                    and not raw.get('outcomes') and obs['created_at'] < auxiliary_cutoff):
+                auxiliary.append(obs['id'])
+        aux_ids = set(auxiliary)
+        archived_edges = [edge for edge in original['edges'] if aux_ids.intersection(edge['source_observation_ids'])]
+        drop.update(auxiliary)
+
+    # Use the existing validated graph projection; keep only reviewed
+    # representatives active. The original reviews stay in the local ledger.
+    keep_reviews=set(plan['review_keep'])
+    retired_reviews=set(plan['drop_review_runs'])
+    if (_review_snapshot_hash(reviews)!=plan['review_snapshot_hash']
+            or not {r['run_id'] for r in reviews}<=keep_reviews|retired_reviews
+            or keep_reviews & retired_reviews):
+        raise ValueError('Review snapshot changed during nightly projection')
+    cancel()
+    active=project_evidence({**plan,'drop_observations':sorted(drop)},[r for r in reviews if r['run_id'] in keep_reviews])
+    # This projection still needs a new revision before it can name an index.
+    active.pop('revision_id', None)
+    if active['source_manifest']['observation_ids']!=[oid for oid in source_ids if oid not in drop]:
+        raise ValueError('Projected evidence does not cover the frozen source')
+    cold={'schema':'nightly-cold-routes-v1','source_hash':manifest['source_hash'],
+          'source_observations':len(source_ids),'observation_ids_hash':digest(source_ids),
+          'active_observations':len(universe-drop),'cold_observations':len(drop),
+          'archived_routes':cold_routes,'archived_run_ids':sorted(retired_reviews),
+          'rollups':deepcopy(plan['rollups']),'execution_permission':False}
+    if auxiliary:
+        cold['auxiliary_observation_ids'] = auxiliary
+        cold['auxiliary_transitions'] = archived_edges
+    active['settings']['nightly_projection']={
+        'schema':cold['schema'],'source_hash':cold['source_hash'],'source_observations':len(source_ids),
+        'observation_ids_hash':cold['observation_ids_hash'],'cold_manifest_hash':digest(cold)}
+    active['request_hash']=digest([active['request_hash'],active['settings']['nightly_projection']])
+    active['report']['nightly_projection']={'source_observations':len(source_ids),
+        'active_observations':cold['active_observations'],'cold_observations':len(drop),
+        'archived_routes':len(cold_routes),'archived_run_ids':len(retired_reviews),'execution_permission':False}
+    cancel()
+    return active,cold
+
+
 def apply_rollups(document,rows):
     document=deepcopy(document)
     for c in document.get('abstractions',[]):
@@ -258,6 +505,11 @@ def _checkpoints(c):
 
 def compact_evidence(c,cutoff,cancel=lambda:None):
     """Publish a validated subset, then retire raw duplicates; no media unlink."""
+    with c.knowledge.physical_retention():
+        return _compact_evidence(c,cutoff,cancel)
+
+
+def _compact_evidence(c,cutoff,cancel):
     from .execution_journal import owner_alive
     from .procedure_compiler import compile_tasks
     from .schema import Node,Observation
@@ -312,6 +564,13 @@ def resume_evidence_retention(c,cancel=lambda:None):
     Files are collected by Retention only after this step succeeds. Repeating
     this operation never increments rollups or changes retained source bytes.
     """
+    intent=c.knowledge.learning_state('evidence_retention_intent') or {}
+    if intent.get('state')!='derived_committed':return
+    with c.knowledge.physical_retention():
+        return _resume_evidence_retention(c,cancel)
+
+
+def _resume_evidence_retention(c,cancel):
     from .execution_journal import owner_alive
     intent=c.knowledge.learning_state('evidence_retention_intent') or {}
     if intent.get('state')!='derived_committed':return
