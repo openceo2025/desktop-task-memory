@@ -201,8 +201,9 @@ def test_the_real_nightly_pass_publishes_with_r10_closed_and_records_nothing(tmp
     finally:
         finish(c)
     text = '\n'.join(lines)
-    assert 'グラボのローカルLLMを起動できませんでした' in text and 'グラボが要らない準備' in text
-    assert '公開にはグラボが必要です' in text      # said before the hours of work, not after
+    assert 'グラボのローカルLLMを起動できませんでした' in text and 'グラボが要らない整理' in text
+    # Said before the hours of work, not after (2026-12-15: the speech waits, the rest is published).
+    assert '公開まで行います' in text and '声の分類だけは、次にグラボがある夜に回します' in text
     assert '途中でグラボをつないだ場合は' in text and 'nvidia-smi' in text
     assert '完了しました' in text
     with hold_data_folder(tmp_path, 'app'):     # released when the command ends
@@ -311,7 +312,9 @@ def test_a_pass_that_runs_out_of_time_continues_with_the_work_kept(tmp_path):
 
 
 @pytest.mark.parametrize('result, message, passes', [
-    ({'state': 'interrupted', 'reason': 'explanations_model_unavailable', 'id': 'a'}, 'グラボをつないで', 1),
+    # The model on the GPU stopped answering and is gone: another pass would leave the speech
+    # for a night with the GPU. Three passes that end the same need a person.
+    ({'state': 'interrupted', 'reason': 'explanations_model_unavailable', 'id': 'a'}, '次にグラボがある夜に回して', 3),
     # The same end three passes running, none further than the one before: a person is needed.
     ({'state': 'interrupted', 'reason': 'embedding_unavailable', 'id': 'a'}, 'run.py --doctor', 3),
     ({'state': 'interrupted', 'reason': 'screen_reading_timed_out', 'id': 'a'}, '読み取りが進みませんでした', 3),
@@ -321,6 +324,8 @@ def test_what_needs_a_person_stops_and_says_what_to_do(tmp_path, result, message
     code, c, lines = organize(tmp_path, [result] * passes + [pytest.fail])
     assert code == 1 and c.closed and len(c.results) == 1
     assert message in lines[-2]
+    # The conclusion first (2026-12-12: "グラボが要らない準備は終わりました" read like a finish).
+    assert lines[-2].startswith('まだ完了していません。')
 
 
 def test_a_pass_that_got_further_than_the_one_before_is_followed_by_another(tmp_path):
@@ -384,12 +389,34 @@ def test_a_gpu_connected_during_the_night_is_used_for_the_speech_kept_and_the_re
     assert '書き起こし前の声が' not in lines[-2] and '完了しました' in text
 
 
-def test_a_night_without_the_gpu_says_how_far_it_came_and_what_it_needs(tmp_path):
+def test_a_night_whose_gpu_model_went_away_publishes_without_the_speech(tmp_path):
+    """The company's decision 2026-12-15: without the GPU, everything but the speech is published."""
     code, c, lines = organize(tmp_path, [{'state': 'interrupted', 'reason': 'explanations_model_unavailable',
-                                          'progress': {'screens_read': 12911, 'screens_total': 12911}}, pytest.fail])
+                                          'progress': {'screens_read': 12911, 'screens_total': 12911}},
+                                         {'state': 'complete', 'id': 'a',
+                                          'progress': {'procedures': 40, 'explanation_groups_deferred': 6}}])
+    assert code == 0 and c.results == []
+    text = '\n'.join(lines)
+    assert 'グラボのローカルLLMが使えなくなりました。声の分類は次にグラボがある夜に回し、' in text
+    assert '完了しました。整理した手順と768次元の索引を公開しました。' in text
+    assert ('  グラボが無いので、声の分類は次にグラボがある夜に回しました（残り6件）。故障ではありません。'
+            '声以外の手順は、いまの版からCodexで使えます。') in lines
+    # A pass that ends the same way three times still says what it needs.
+    code, c, lines = organize(tmp_path, [{'state': 'interrupted', 'reason': 'explanations_model_unavailable',
+                                          'progress': {'screens_read': 12911, 'screens_total': 12911}}] * 3
+                              + [pytest.fail])
     assert code == 1 and len(c.results) == 1
-    assert '画面の文字は 12,911/12,911枚 を読み終えています' in lines[-2] and 'グラボをつないで' in lines[-2]
-    assert '次回はその続きから' in lines[-2]
+    assert lines[-2].startswith('まだ完了していません。声の分類の所で止まりました。')
+    assert '画面の文字は 12,911/12,911枚 を読み終えています' in lines[-2] and '次回はその続きから' in lines[-2]
+
+
+def test_a_night_with_the_gpu_says_it_added_the_speech_left_before(tmp_path):
+    code, c, lines = organize(tmp_path, [{'state': 'complete', 'id': 'a',
+                                          'progress': {'explanation_groups_caught_up': 6,
+                                                       'explanation_groups_deferred': 0}}])
+    assert code == 0
+    assert '  前の夜に回した声の分類6件を足して、公開中の版を更新しました。' in lines
+    assert not any('夜に回しました' in line for line in lines)
 
 
 def test_the_line_shown_while_waiting_names_the_step_its_count_and_the_time_left():
@@ -412,6 +439,17 @@ def test_the_line_shown_while_waiting_names_the_step_its_count_and_the_time_left
     assert nightly_run.stage(after)[0] == '手順の組み立て'
     assert nightly_run.stage({**after, 'progress': {**after['progress'], 'holdout_remaining': 3}})[0] == '手順の検証'
     assert nightly_run.stage({'state': 'running', 'phase': 'verify'})[0] == '検証と768次元索引の作成'
+    # Company night of 2026-12-12: without the GPU, 8-10 minutes of preparing the procedures'
+    # material were shown as the speech ("101/107件"). The step under way is named, with its count.
+    waiting = {**speech, 'progress': {**speech['progress'], 'source_sections_total': 1200, 'source_sections_done': 340,
+                                      'source_sections_reused': 300, 'source_sections_without_gpu': True}}
+    assert nightly_run.stage(waiting) == ('手順の材料作り（グラボが要らない準備）', 340, 1200, '区間', 40)
+    making = {**after, 'progress': {**after['progress'], 'source_sections_total': 1200, 'source_sections_done': 0,
+                                    'source_sections_without_gpu': False}}
+    assert nightly_run.stage(making) == ('手順の材料作り', 0, 1200, '区間', 0)
+    making['progress']['source_sections_done'] = 1200            # all made: what follows is the assembly
+    assert nightly_run.stage(making)[0] == '手順の組み立て'
+    assert nightly_run.stage({**making, 'progress': {**making['progress'], 'screens_read': 3}})[0] == '画面の文字の読み取り'
     assert nightly_run.stage({})[0] == '準備'
     pace = nightly_run.Pace()
     assert pace.left('read', 3192, 12911 - 3192, 100.) is None     # nothing to judge the speed by yet
@@ -434,18 +472,28 @@ def test_the_progress_line_reads_the_running_pass(tmp_path):
     assert line == '  整理中です（2分経過）: 画面の文字の読み取り 3,192/12,911枚'
     pace.first = (time.monotonic() - 120, 2192)                     # 1,000 screens in two minutes
     assert 'この工程の残りの目安 約19分' in run._progress_line(time.monotonic() - 245, pace)
+    waiting = {'state': 'running', 'phase': 'build', 'capacity': {'workload': {'explanation_groups': 107}},
+               'progress': {'screens_total': 8408, 'screens_read': 8408, 'explanation_groups_pending': 6,
+                            'source_sections_total': 1532, 'source_sections_done': 410,
+                            'source_sections_without_gpu': True}}
+    with closing(sqlite3.connect(tmp_path / 'knowledge.sqlite3')) as db, db:
+        db.execute('INSERT INTO nightly_runs VALUES(?,?,?,?)', ('b', None, None, json.dumps(waiting)))
+    assert run._progress_line(time.monotonic() - 600, nightly_run.Pace()) == (
+        '  整理中です（10分経過）: 手順の材料作り（グラボが要らない準備） 410/1,532区間')
     assert NightlyRun(tmp_path / 'nothing', out=lambda text: None)._progress_line(
         time.monotonic(), nightly_run.Pace()) == '  整理中です（0分経過）: 準備'
 
 
 def test_a_model_left_running_by_someone_else_is_named_instead_of_the_gpu(tmp_path):
     (tmp_path / 'memory.sqlite3').write_bytes(b'')
-    c = Closed([{'state': 'interrupted', 'reason': 'explanations_model_unavailable', 'id': 'a'}])
+    c = Closed([{'state': 'complete', 'id': 'a', 'progress': {'explanation_groups_deferred': 2}}])
     c.model = {'status': 'ready', 'device': 'external', 'url': 'http://127.0.0.1:8097'}
     lines = []
-    assert NightlyRun(tmp_path, out=lines.append, make_controller=lambda d: c).run() == 1
+    assert NightlyRun(tmp_path, out=lines.append, make_controller=lambda d: c).run() == 0
     assert any('すでに起動しているローカルLLM（http://127.0.0.1:8097）' in line for line in lines)
-    assert 'PCを再起動してから' in lines[-2] and 'グラボをつないで' not in lines[-2]
+    text = '\n'.join(lines)
+    assert 'R10がグラボで起動したローカルLLMが無いので、声の分類は次にグラボがある夜に回しました（残り2件）' in text
+    assert 'PCを再起動してから実行すると' in text and 'グラボが無いので' not in text
 
 
 def test_the_pc_is_kept_from_sleeping_only_while_the_command_organizes(tmp_path, monkeypatch):
@@ -516,6 +564,16 @@ def test_an_error_in_a_pass_is_reported_and_the_models_are_stopped(tmp_path):
     code, c, lines = organize(tmp_path, [broken])
     assert code == 1 and c.closed
     assert any('ValueError' in line for line in lines) and lines[-1].startswith('ローカルLLMと索引用')
+    assert lines[-3].startswith('まだ完了していません。整理中にエラーが起きました: ValueError')
+
+
+def test_only_a_finished_night_reads_as_finished(tmp_path):
+    code, c, lines = organize(tmp_path, [{'state': 'complete', 'id': 'a'}])
+    assert code == 0 and not any('まだ完了していません' in line for line in lines)
+    code, c, lines = organize(tmp_path, [{'state': 'interrupted', 'reason': 'cancelled'}])
+    assert code == 1 and lines[-2] == 'まだ完了していません。途中で止めました。次回は保存済みの工程から続けます。'
+    code, c, lines = organize(tmp_path, [{'state': 'failed', 'reason': 'something_new'}])
+    assert code == 1 and lines[-2].startswith('まだ完了していません。（状態: failed / something_new）')
 
 
 def test_a_finished_night_says_how_many_procedures_kept_no_text(tmp_path):

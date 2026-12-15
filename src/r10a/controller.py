@@ -2858,6 +2858,10 @@ class Controller:
                   'interrupted': '夜間整理を中断しました。次回は保存済みの工程から再開します。'}
         if report['state'] in labels:
             detail = labels[report['state']]
+            deferred = (report.get('progress') or {}).get('explanation_groups_deferred') or 0
+            if report['state']=='complete' and deferred:
+                # Not a failure: the speech waits for a night with the GPU (2026-12-15).
+                detail += f'グラボが無いので、声の分類は次にグラボがある夜に回しました（残り{deferred}件）。'
             self._organization_progress('result', detail, report['state'])
             self._status(detail)
         return report
