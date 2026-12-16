@@ -346,3 +346,60 @@ def test_a_night_without_the_model_defers_only_the_groups_it_must_classify(memor
     later = memory.recall.run(selector,cache_identity='fixture-v1',defer_absent_model=True)
     assert later['deferred_groups']==0 and selector.calls==10
     assert later['reused_groups']==10 and later['reclassified_groups']==10
+
+
+def test_screen_query_reuses_exact_indexed_view_across_runs(memory, monkeypatch):
+    from r10a import retrospective
+    for i, color in enumerate(['red', 'salmon', 'tomato', 'orange']):
+        memory.observe(i, color)
+    for i in range(12):
+        start = 100 + 50*i
+        memory.observe(start, 'red')
+        memory.utterance(f'Alpha {i}', start, start+2)
+    encode = memory.embed.encode
+    images, features = [], []
+    normalized = retrospective.normalized
+    def observe_features(text):
+        features.append(text)
+        return normalized(text)
+    def count(text='', image=None):
+        if image is not None:
+            images.append(text)
+        return encode(text, image)
+    monkeypatch.setattr(memory.embed, 'encode', count)
+    monkeypatch.setattr(retrospective, 'normalized', observe_features)
+    for attempt in range(2):
+        images.clear()
+        features.clear()
+        result = memory.recall.run(Selector())
+        assert result['supported_links'] == 48 and result['candidate_links'] == 0
+        assert all(link['scores']['screen_to_screen']==pytest.approx(1) for link in memory.recall.links())
+        assert len(images) == (0 if attempt else 4)  # one per unique image, none on resume
+        assert len(features) == 4  # one per frame and pass, not per anchor x target
+
+
+def test_indexed_query_is_bound_to_its_node_and_multimodal_view(memory):
+    index = memory.recall.index
+    red = index.index('anchor', 'Beta', Image.new('RGB', (1, 1), 'red'))
+    index.index('anchor', 'Beta')  # same node but opposite text-only vector
+    index.index('first', 'Alpha')
+    index.index('second', 'Beta')
+    allowed = ['first', 'second']
+    hits = index.search_hits(indexed_query=('anchor', red['source_hash']), allowed_ids=allowed)
+    assert [h['node_id'] for h in hits] == allowed
+    with pytest.raises(EmbeddingUnavailable):
+        index.search_hits(indexed_query=('second', red['source_hash']), allowed_ids=allowed)
+    with pytest.raises(ValueError):
+        index.search_hits(text='different', indexed_query=('anchor', red['source_hash']))
+
+
+def test_float32_retrieval_keeps_ranking_and_stable_ties(memory, monkeypatch):
+    index = memory.recall.index
+    vectors = {'anchor':[.31,.59,.78], 'a':[.2,.3,.4], 'b':[.2,.3,.4], 'c':[1.,0.,0.]}
+    monkeypatch.setattr(memory.embed, 'encode', lambda text='',image=None:vectors[text])
+    views = {key:index.index(key,key) for key in vectors}
+    options = dict(allowed_ids=['b','c','a'])
+    regular = index.search_hits(text='anchor',**options)
+    reused = index.search_hits(indexed_query=('anchor',views['anchor']['source_hash']),**options)
+    assert [h['node_id'] for h in regular] == [h['node_id'] for h in reused] == ['a','b','c']
+    assert [h['score'] for h in reused] == pytest.approx([h['score'] for h in regular],abs=1e-7)

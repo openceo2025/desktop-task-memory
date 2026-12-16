@@ -103,12 +103,17 @@ def host(facts):
     return matches[0].removeprefix('www.') if matches else ''
 
 
-def overlap(first, second):
-    def features(facts):
-        text = normalized(screen_text(facts))
-        return {text[i:i+3] for i in range(len(text)-2)}
-    a, b = features(first), features(second)
+def _trigrams(text):
+    text = normalized(text)
+    return {text[i:i+3] for i in range(len(text)-2)}
+
+
+def _overlap(a, b):
     return len(a & b) / max(1, min(len(a), len(b)))
+
+
+def overlap(first, second):
+    return _overlap(_trigrams(screen_text(first)), _trigrams(screen_text(second)))
 
 
 class RetrospectiveMemory:
@@ -270,7 +275,19 @@ class RetrospectiveMemory:
         frames = self.frames(cancel,utterances=utterances,clocks=clocks,include=include if cache else lambda ref:True)
         # Capture-time neighbours and OCR-shortlisted earlier screens get whole
         # screen views, complementing the existing atomic target crop index.
-        indexed=set()
+        indexed = {}
+        # Only this run retains OCR features; bound memory even for a long history.
+        features, remaining = {}, 250_000
+        def grams(fid):
+            nonlocal remaining
+            if fid in features:
+                return features[fid]
+            result = _trigrams(frames[fid]['text'])
+            if len(result) <= remaining:
+                features[fid] = result
+                remaining -= len(result)
+            return result
+
         def picture(frame):
             with Image.open(frame['path']) as image: result=image.convert('RGB')
             result.thumbnail((640,640))
@@ -280,8 +297,8 @@ class RetrospectiveMemory:
                 cancel()
                 if fid in indexed:continue
                 frame=frames[fid]
-                self.index.index(fid,frame['text'],picture(frame),should_commit=lambda:self._allowed(cancel))
-                indexed.add(fid)
+                view = self.index.index(fid,frame['text'],picture(frame),should_commit=lambda:self._allowed(cancel))
+                indexed[fid] = view['source_hash']
                 progress({'indexed_screens':len(indexed),'total_screens':len(frames)})
         live_cache_keys = []
         for position,chunk in enumerate(chunks):
@@ -409,18 +426,25 @@ class RetrospectiveMemory:
                 item['anchors'].append({'frame_id':fid,'path':anchor['path'],'text_score':score,
                                         'host':anchor['host'],'references':[r for r in anchor['references']
                                         if r['clock_id']==clock and r['at'] is not None and start-1<=r['at']<=end+15]})
-                earlier={key:refs for key,refs in prior.items() if
-                         not (anchor['host'] and frames[key]['host'] and anchor['host']!=frames[key]['host'])}
-                # OCR is a cheap evidence filter; expensive visual embeddings
-                # are bounded to the most similar candidates for this reference.
-                earlier={key:earlier[key] for key in sorted(earlier,key=lambda key:overlap(anchor['facts'],frames[key]['facts']),reverse=True)
-                         if overlap(anchor['facts'],frames[key]['facts'])>=.40}
-                earlier=dict(list(earlier.items())[:60])
+                # Score once per eligible pair. Keep the same thresholds, stable
+                # sort order and 60-screen visual shortlist as before.
+                a, overlaps = grams(fid), {}
+                for i, key in enumerate(prior):
+                    if i % 128 == 0:
+                        cancel()
+                    other = frames[key]['host']
+                    if anchor['host'] and other and anchor['host'] != other:
+                        continue
+                    shared = _overlap(a, grams(key))
+                    if shared >= .40:
+                        overlaps[key] = shared
+                earlier = sorted(overlaps, key=overlaps.get, reverse=True)[:60]
                 ensure(earlier)
-                matches=self.index.search(text=anchor['text'], image=picture(anchor),allowed_ids=earlier,limit=24)
+                matches = self.index.search_hits(indexed_query=(fid, indexed[fid]), allowed_ids=earlier, limit=24)
                 cancel()
-                for target,visual_score in matches:
-                    target_frame=frames[target];ocr_score=overlap(anchor['facts'],target_frame['facts'])
+                for hit in matches:
+                    target, visual_score = hit['node_id'], hit['score']
+                    target_frame=frames[target];ocr_score=overlaps[target]
                     same_host=bool(anchor['host'] and anchor['host']==target_frame['host'])
                     supported=visual_score>=.94 and ocr_score>=.72 and (same_host or visual_score>=.985)
                     if visual_score<.88 or ocr_score<.40:continue
@@ -432,7 +456,7 @@ class RetrospectiveMemory:
                           'anchor_frame_id':fid,'anchor_path':anchor['path'],
                           'anchor_references':item['anchors'][-1]['references'],
                           'target_frame_id':target,'target_path':target_frame['path'],
-                          'references':earlier[target],'state':'supported' if supported else 'candidate',
+                          'references':prior[target],'state':'supported' if supported else 'candidate',
                           'scores':{'speech_to_screen':score,'screen_to_screen':visual_score,'ocr_overlap':ocr_score},
                           'same_address_host':same_host,'host':anchor['host'], 'relation':'explains_earlier_screen_visit',
                           'executable':False,'success_evidence':False,'version':VERSION,'model_id':self.index.model_id}

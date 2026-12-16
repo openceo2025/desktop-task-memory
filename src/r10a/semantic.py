@@ -197,12 +197,15 @@ class SemanticIndex:
     def search_hits(self, text: str = "", image=None, limit: int = 9,
                     allowed_ids: Iterable[str] | None = None, allowed_observations: Iterable[str] | None = None,
                     allowed_texts_by_node: dict[str,set[str]] | None = None,
-                    pictures_any_text: bool = False) -> list[dict]:
+                    pictures_any_text: bool = False, *,
+                    indexed_query: tuple[str, str] | None = None) -> list[dict]:
         """Keep the exact winning observation beside the cosine score.
 
         ``allowed_texts_by_node`` retires views of revised meanings. With
         ``pictures_any_text`` it applies to text views only: a picture view
         is embedded once and keeps whatever text it was joined to then.
+        For a query just indexed by this caller, pass its exact (node, source
+        hash) instead of sending the same image and text to the model again.
         """
         if not isinstance(limit, int) or limit < 1:
             raise ValueError("limit must be a positive integer")
@@ -227,9 +230,23 @@ class SemanticIndex:
         self.last_search={'sql_rows':len(rows),'comparisons':0,'elapsed_seconds':time.perf_counter()-started}
         if not rows:
             return []
-        with self._encode_lock:
-            self._check()
-            query = self._vector(self.embedder.encode(text=text, image=image))
+        if indexed_query is None:
+            with self._encode_lock:
+                self._check()
+                query = self._vector(self.embedder.encode(text=text, image=image))
+        else:
+            if text or image is not None:
+                raise ValueError("Use either an indexed query or new input")
+            node, source = indexed_query
+            with self._lock:
+                self._check()
+                cached = self._db.execute("""SELECT v.dimension, v.vector FROM semantic_representations r
+                    JOIN semantic_vectors v USING(model_id, source_hash)
+                    WHERE r.model_id=? AND r.node_id=? AND r.source_hash=? LIMIT 1""",
+                    (self.model_id, node, source)).fetchone()
+            if not cached or cached["dimension"] != self.dimension or len(cached["vector"]) != 4*self.dimension:
+                raise EmbeddingUnavailable("Indexed query missing or incompatible")
+            query = self._vector(struct.unpack(f"<{self.dimension}f", cached["vector"]))
         best = {}
         for row in rows:
             if row["dimension"] != self.dimension:
