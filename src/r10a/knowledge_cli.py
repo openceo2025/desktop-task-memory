@@ -129,6 +129,8 @@ def main(argv=None):
     subs=parser.add_subparsers(dest='command',required=True)
     subs.add_parser('serve');subs.add_parser('status');subs.add_parser('config')
     subs.add_parser('codex-setup',help='Write .codex/config.toml in this folder for Codex (never overwrites)')
+    prepare=subs.add_parser('prepare',help='Review one historical route; never executes or copies recorded inputs')
+    prepare.add_argument('query');prepare.add_argument('--screen-anchor')
     search=subs.add_parser('search');search.add_argument('query');search.add_argument('--limit',type=int,default=5)
     search.add_argument('--mode',choices=['semantic','keyword','recent'],default='semantic')
     procedure=subs.add_parser('procedure');procedure.add_argument('procedure_id');procedure.add_argument('--offset',type=int,default=0)
@@ -190,6 +192,9 @@ def main(argv=None):
             from .knowledge_mcp import KnowledgeMCP
             KnowledgeMCP(reader).serve();return
         if args.command=='status':result=reader.status()
+        elif args.command=='prepare':
+            from .task_review import prepare_task
+            result=prepare_task(reader,args.query,args.screen_anchor)
         elif args.command=='search':result=reader.search(args.query,args.limit,args.mode)
         elif args.command=='procedure':result=reader.procedure(args.procedure_id,args.entry_index,args.offset,args.limit)
         elif args.command=='node':result=reader.node(args.node_id,args.observation_id)

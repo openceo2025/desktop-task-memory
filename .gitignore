@@ -12,6 +12,9 @@ data/
 data-*/
 company-recordings/
 exports/
+reports/
+cases.json
+paraphrases.json
 tools/runtime/
 
 # Verification copies, screenshots, reports and model servers.

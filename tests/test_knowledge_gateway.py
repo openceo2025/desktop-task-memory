@@ -255,7 +255,10 @@ def test_mcp_protocol_images_and_input_validation(sample):
     init=mcp.dispatch({'jsonrpc':'2.0','id':1,'method':'initialize','params':{}})
     assert init['result']['serverInfo']['name']=='r10-knowledge'
     listed=mcp.dispatch({'id':2,'method':'tools/list'})['result']['tools']
-    assert len(listed)==8
+    assert len(listed)==9 and 'r10_prepare_task' in {t['name'] for t in listed}
+    held=mcp.call('r10_prepare_task',{'query':'画面'})['structuredContent']
+    assert held['state']=='no_nightly_publication' and not held['can_execute']
+    with pytest.raises(ValueError):mcp.call('r10_prepare_task',{'query':'画面','execute':True})
     assert {t['name'] for t in listed if not t['annotations']['readOnlyHint']}=={'r10_submit_feedback'}
     image=mcp.call('r10_get_evidence',{'observation_id':'o0'})
     assert image['content'][1]['type']=='image' and image['structuredContent']['historical']

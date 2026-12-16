@@ -151,3 +151,123 @@ def test_without_a_published_night_or_a_second_day_it_says_why(tmp_path):
     assert '古い仕事と新しい仕事を分けられません' in said[-1]
     assert json.loads((tmp_path / 'out2' / 'report.json').read_text(encoding='utf-8'))['codex_ready'] is False
 
+
+
+def test_read_only_review_requires_corroboration_and_holds_a_wrong_screen(tmp_path,monkeypatch):
+    from nightly_acceptance import auto_cases, CONTROL_QUERY
+    from r10a.knowledge_mcp import KnowledgeMCP
+    from r10a.knowledge_reader import KnowledgeReader
+
+    data, _ = organize(tmp_path)
+    before = fingerprint(data)
+    reader = KnowledgeReader(data, WordEmbedder())
+    mcp = KnowledgeMCP(reader)
+    def prepare(query, **options):
+        result = mcp.call('r10_prepare_task',dict(query=query,**options))['structuredContent']
+        assert not result['can_execute'] and result['human_approval_required_before_changes']
+        assert not result['current_screen_verified'] and not result['current_result_verified']
+        return result
+
+    cases,_ = auto_cases(data)
+    form = next(c for c in cases if c.get('bindings'))
+    review = prepare(form['query'])
+    assert review['fields']==review['fields_with_witness']==2
+    assert review['steps']==len(form['expected_steps'])
+    assert review['procedure']['procedure_id']==form['expected']
+    for role in ('before','after'):
+        ref = review[role]
+        assert ref['revision']==review['knowledge_revision']
+        proof = mcp.call('r10_get_evidence',ref)['structuredContent']
+        assert proof['historical']
+        if role=='after':
+            assert proof['sha256']==form['result_sha256']
+    assert not any(t in json.dumps(review) for t in ['08:07','17:13','Larch','recorded_args','recorded_point','.png'])
+    assert reader.search(CONTROL_QUERY)['procedures']  # a candidate is not a match
+    assert prepare(CONTROL_QUERY)['state']=='needs_context'
+    query = 'Check Inventory'
+    assert prepare(query)['state']=='needs_context'
+    assert prepare(query,screen_anchor='Inventory')['basis']=='shared_subject'
+    held = prepare(query,screen_anchor='Tax ledger')
+    assert held['state']=='screen_mismatch' and 'procedure' not in held
+    with pytest.raises(ValueError):
+        prepare(query,screen_anchor='   ')
+    assert fingerprint(data)==before
+    original = reader.procedure
+    def missing(**options):
+        page = original(**options)
+        page['steps'][1]['source_active'] = False
+        return page
+    monkeypatch.setattr(reader,'procedure',missing)
+    assert prepare(form['query'])['state']=='incomplete_evidence'
+    # Even a duplicate outside the top five makes this subject ambiguous.
+    doc, _ = reader._knowledge()
+    match = next(p for p in doc['procedures'] if 'Inventory' in p['task']['label'])
+    doc['procedures'].append(dict(match,id='not-ranked-duplicate'))
+    assert prepare(query,screen_anchor='Inventory')['state']=='ambiguous'
+    monkeypatch.setattr(reader,'search',lambda q:{'knowledge_revision':'other'})
+    with pytest.raises(ValueError,match='revision changed'):
+        prepare(query)
+
+
+def test_independent_wording_and_controls_are_scored_without_sharing_them(tmp_path):
+    from nightly_acceptance import auto_cases, evaluate, explain, with_paraphrases
+
+    data, _ = organize(tmp_path)
+    cases, summary = auto_cases(data)
+    selected = next(c for c in cases if 'Inventory' in c['query'])
+    key = selected['expected']
+    source = tmp_path/'paraphrases.json'
+    source.write_text(json.dumps({key:'Check Inventory'}),encoding='utf-8')
+    extended = with_paraphrases(cases,source)
+    checks = evaluate(data, WordEmbedder(), extended)
+    assert checks['paraphrase_cases']==checks['paraphrase_verified']==1 and checks['codex_ready']
+    assert checks['negative_with_candidate']==checks['negative_held']==1
+    assert not checks['execution_performed']
+    for value in ('Check Inventory',key,'Tax ledger'):
+        assert value not in json.dumps(checks,ensure_ascii=False) + str(explain(checks,summary))
+    # The evaluator must fail if a purported negative actually gets a review packet.
+    checks = evaluate(data, WordEmbedder(), [*cases[:-1],{'query':selected['query']}])
+    assert checks['negative_held']==0 and not checks['codex_ready'] and not checks['passed']
+    partial = [dict(c,unwitnessed_fields=1) if c.get('bindings') else c for c in cases]
+    fields = evaluate(data, WordEmbedder(), partial)
+    assert fields['unwitnessed_field_cases']==1 and not fields['codex_ready'] and not fields['passed']
+    source.write_text(json.dumps({key:'Check Tax ledger'}),encoding='utf-8')
+    wrong = evaluate(data,WordEmbedder(),with_paraphrases(cases,source))
+    assert wrong['paraphrase_verified']==0 and not wrong['codex_ready']
+    for invalid in ['{}','[]','{"stale":"Open an inventory"}',json.dumps({key:'  '}),
+                    json.dumps({key:selected['query']}),f'{{"{key}":"first","{key}":"second"}}']:
+        source.write_text(invalid,encoding='utf-8')
+        with pytest.raises(ValueError):
+            with_paraphrases(cases,source)
+
+
+def test_device_and_nested_times_are_only_for_the_published_run(tmp_path):
+    import sqlite3
+    from nightly_acceptance import auto_cases, evaluate, explain
+    data, _ = organize(tmp_path)
+    cases, summary = auto_cases(data)
+    evidence = {'gpu_layers':3,'total_layers':7,'cuda_model_buffer':True}
+    with sqlite3.connect(data/'knowledge.sqlite3') as db:
+        row = db.execute('SELECT receipt FROM nightly_runs').fetchone()
+        run = json.loads(row[0])
+        run['progress'].update(speech_model='gpu',speech_offload={**evidence,'raw':'PRIVATE_TOKEN'},
+                               embedding_mode='cpu_requested')
+        run['capacity']['measured']['build'].update(
+            speech_matching={'calls':1,'seconds':10,'text':'PRIVATE_TIMING'},
+            speech_embedding={'calls':2,'seconds':4,'other':'PRIVATE_TIMING'})
+        db.execute('UPDATE nightly_runs SET receipt=?',(json.dumps(run),))
+    checks = evaluate(data,WordEmbedder(),cases)
+    assert checks['speech_offload']==evidence and checks['embedding_mode']=='cpu_requested'
+    lines = '\n'.join(explain(checks,summary))
+    assert '3/7層' in lines and 'CUDAモデル領域あり' in lines and '10.0秒' in lines and '4.0秒' in lines
+    assert 'PRIVATE' not in lines+json.dumps(checks)
+    with sqlite3.connect(data/'knowledge.sqlite3') as db:
+        run['progress']['speech_model']='external'
+        db.execute('UPDATE nightly_runs SET receipt=?',(json.dumps(run),))
+    assert evaluate(data,WordEmbedder(),cases)['speech_offload']=={}
+    with sqlite3.connect(data/'knowledge.sqlite3') as db:
+        run['publication'][1] += 1
+        db.execute('UPDATE nightly_runs SET receipt=?',(json.dumps(run),))
+    stale = evaluate(data,WordEmbedder(),cases)
+    assert not stale['all_observations_covered'] and 'capacity' not in stale
+    assert stale['embedding_mode']=='unknown' and not stale['codex_ready']
