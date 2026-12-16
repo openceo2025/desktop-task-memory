@@ -1,7 +1,7 @@
 """Freeze, compare, and compile one whole-history publication."""
 from bisect import bisect_right
 from collections import defaultdict
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -675,7 +675,8 @@ class BudgetBackend:
     ``patience`` multiplies the time one index request may take: a night that
     was given hours waits longer for a slow PC than the scheduled hour can.
     """
-    def __init__(self, backend, budget, start=None, patience=1):
+    def __init__(self, backend, budget, start=None, patience=1, *, speech=False):
+        self.speech = speech
         self.backend,self.budget = backend,budget
         self.start = start
         self.patience = patience
@@ -712,7 +713,9 @@ class BudgetBackend:
                 self.start(self.budget)
             self.start = None
         self.budget()
-        with self.budget.measure('embedding'):
+        # A subset of embedding; never add this again in the capacity forecast.
+        subset = self.budget.measure('speech_embedding') if self.speech else nullcontext()
+        with self.budget.measure('embedding'), subset:
             if isinstance(self.backend, LocalEmbedder):
                 # LocalEmbedder makes one identity request and one inference request.
                 with self.budget.request(EMBED_SECONDS*self.patience,ModelUnavailable) as timeout:
@@ -723,7 +726,8 @@ class BudgetBackend:
 def publish_verification_copy(knowledge, source, scheduled_hour=3, *, embedder=None, ocr=None,
                               cancel=lambda:None, wall=lambda:datetime.now(timezone.utc),
                               extract_tasks=None, scheduled=False, start_embedding=False,
-                              learn_explanations=True, voice_selector=None, voice_device=None, allow_cpu_speech=False,
+                              learn_explanations=True, voice_selector=None, voice_device=None, voice_offload=None,
+                              allow_cpu_speech=False,
                               readers=None, seconds=None):
     """MCP-visible nightly generation for a verification copy.
 
@@ -783,7 +787,12 @@ def publish_verification_copy(knowledge, source, scheduled_hour=3, *, embedder=N
 
     def start(budget):
         if server is not None:
-            server.start(timeout=budget.timeout(90))
+            started = server.start(timeout=budget.timeout(90))
+            # -ngl 0 is known only for our own child, not an existing endpoint.
+            if started and started.get('owned') and server.url == embedder.url:
+                budget.progress['embedding_mode'] = 'cpu_requested'
+            else:
+                budget.progress['embedding_mode'] = 'unknown'
 
     def capture(budget):
         return _freeze(root,knowledge,source,budget)
@@ -799,6 +808,8 @@ def publish_verification_copy(knowledge, source, scheduled_hour=3, *, embedder=N
         prepare_fence(root,budget)
         # A pass that continues a receipt starts its own count of sections (see nightly_run.stage).
         for key in ('source_sections_total','source_sections_done','source_sections_reused','source_sections_without_gpu'):
+            budget.progress.pop(key,None)
+        for key in ('speech_offload','speech_model','embedding_mode'):
             budget.progress.pop(key,None)
         budget.progress['collected_generations'] = collect(knowledge,base,budget)
         previous = knowledge.read_revision(base[0]) if base[0] else None
@@ -877,6 +888,13 @@ def publish_verification_copy(knowledge, source, scheduled_hour=3, *, embedder=N
                             budget()
                             if not speech_model_here():
                                 raise SpeechModelAbsent('夜間の音声整理はGPUで動くローカルLLMを待っています。')
+                            # The device can change during OCR. Keep the latest
+                            # classifier launch snapshot, not an old pass's log.
+                            if isinstance(selector,LocalSelector):
+                                device = voice_device() if voice_device is not None else 'external'
+                                budget.progress['speech_model'] = device or 'unavailable'
+                                budget.progress['speech_offload'] = (
+                                    voice_offload() if device=='gpu' and voice_offload else {})
                             with budget.measure('slm'):
                                 if isinstance(selector,LocalSelector):
                                     return selector.classify_intent(question,choices,context=context,budget=budget)
@@ -886,7 +904,7 @@ def publish_verification_copy(knowledge, source, scheduled_hour=3, *, embedder=N
                     links = []
                     try:
                         with closing(RetrospectiveMemory(None,root/'nightly-retrospective.sqlite3',
-                                     BudgetBackend(embedder,budget,start,patience),passive)) as retrospective:
+                                     BudgetBackend(embedder,budget,start,patience,speech=True),passive)) as retrospective:
                             # Without the GPU only the speech waits: what needs no model
                             # (matched before, or no screen to match) is done, the rest is
                             # left for a night with the GPU, and tonight still publishes.
@@ -894,10 +912,11 @@ def publish_verification_copy(knowledge, source, scheduled_hour=3, *, embedder=N
                             # transcribed today. Keep the frozen snapshot in capture order.
                             ordered = (sorted(chunks,key=lambda c: retrospective.group_id(c) not in pending_ids)
                                        if pending_ids else chunks)
-                            spoken = retrospective.run(TimedSelector(),cancel=budget,progress=budget.report,
-                                utterances=[u for chunk in chunks for u in chunk],clocks=frozen['speech_clocks'],
-                                on_link=links.append,grouped=ordered,cache_identity=speech_cache,
-                                defer_absent_model=True) or {}
+                            with budget.measure('speech_matching'):
+                                spoken = retrospective.run(TimedSelector(),cancel=budget,progress=budget.report,
+                                    utterances=[u for chunk in chunks for u in chunk],clocks=frozen['speech_clocks'],
+                                    on_link=links.append,grouped=ordered,cache_identity=speech_cache,
+                                    defer_absent_model=True) or {}
                     except EmbeddingUnavailable as error:
                         raise NightlyDeferred('embedding_unavailable') from error
                     except ModelUnavailable as error:

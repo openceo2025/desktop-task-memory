@@ -68,7 +68,8 @@ def hook_error_kind(value):
 
 
 def linked(path):
-    return bool(path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT) if os.name=='nt' else path.is_symlink()
+    info = path.lstat()  # distinguish missing paths from ordinary files on every platform
+    return bool(info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT) if os.name=='nt' else stat.S_ISLNK(info.st_mode)
 
 
 def directory_size(path, *, max_seconds=10, max_files=200000):
@@ -682,6 +683,16 @@ def audit_nightly(root, *, expected_head=None):
     def measures(data,keys):
         return {k:v for k in keys if (v:=number(data.get(k))) is not None and v>=0}
 
+    def offload_fields(progress):
+        value = progress.get('speech_offload')
+        if progress.get('speech_model')!='gpu' or not isinstance(value,dict):
+            return {}
+        loaded,total,cuda = (value.get(k) for k in ('gpu_layers','total_layers','cuda_model_buffer'))
+        if (type(loaded) is not int or type(total) is not int or type(cuda) is not bool
+                or not 0 <= loaded <= total <= 9999 or total==0 or (cuda and not loaded)):
+            return {}
+        return {'gpu_layers':loaded,'total_layers':total,'cuda_model_buffer':cuda}
+
     def capacity_fields(receipt):
         capacity = receipt.get('capacity')
         if not isinstance(capacity,dict):
@@ -694,6 +705,7 @@ def audit_nightly(root, *, expected_head=None):
         stages = ('setup','ocr','embedding','slm')
         estimate_keys += tuple(f'{stage}_{field}' for stage in stages if stage!='setup' for field in
                                ('seconds_per_request','estimated_requests','estimated_seconds','request_capacity'))
+        stages += ('speech_matching','speech_embedding')
         measured = capacity.get('measured',{})
         forecasts = {}
         for name in ('forecast','verification_forecast'):
@@ -729,6 +741,9 @@ def audit_nightly(root, *, expected_head=None):
                         'explanations_model_unavailable','screen_reading_timed_out'}),
                     'speech_model':safe(row.get('progress',{}).get('speech_model'),
                                         {'gpu','external','cpu','unavailable'}),
+                    'speech_offload':offload_fields(row.get('progress',{})),
+                    'embedding_mode':('cpu_requested' if row.get('progress',{}).get('embedding_mode')=='cpu_requested'
+                                      else 'unknown'),
                     'is_current_publication':bool(active and published==[active,switch] and
                                                   (expected_head is None or published==expected_head)),
                     **measures(row,('elapsed_seconds','active_work_seconds')),

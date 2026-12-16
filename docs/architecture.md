@@ -60,3 +60,16 @@ For a stdio client, set its command to the Python executable in your environment
 The included tool list is in [knowledge_mcp.py](../src/r10a/knowledge_mcp.py). `r10_search_memory` returns candidate procedures and facts. `r10_get_procedure` and `r10_get_node` return the steps and graph links. `r10_get_evidence` retrieves an individual image, and `r10_get_timeline` reads recorded activity in order. `r10_submit_feedback` writes to `feedback.sqlite3` and tags external results with their source.
 
 The MCP server opens original memory read-only. It can start the CPU embedder when requested. It does not expose a desktop-input command. Evidence it returns can contain the recorded screen or text. Scope each MCP connection to an authorized memory directory.
+
+
+### Review before acting
+
+[日本語の確認手順](agent-review.ja.md)
+
+`r10_prepare_task` gives a small, read-only first response without original input values, coordinates, paths or images. Use a non-sensitive request, e.g. `{"query":"Check Inventory","screen_anchor":"Inventory"}`. The optional anchor is a short literal subject the caller actually sees on both the current screen and the request. It must also occur in one recorded label and the first step. Without it, only a unique normalized label match qualifies. A date mismatch, multiple routes, retired steps or missing before/after references stop the handoff. A subject match does **not** prove intent or verify the live screen.
+
+For `review_candidate`, use `procedure` as arguments to `r10_get_procedure` and `before`/`after` with `r10_get_evidence` only if allowed to read that content. Keep the revision; start again on a change. For any other state, clarify rather than replaying search results. The original search tools are still available for research. No new tool drives input, grants permission, uploads records, or proves task completion. Compare the current subject, fields and intended values, get approval before consequential actions, and verify a fresh result.
+
+`tools/nightly_acceptance.py --data .\data` distinguishes raw candidates from a withheld control, and checks sampled historical routes, committed fields and result images. Optionally rerun with `--paraphrases .\reports\paraphrases.json`: supply a private JSON object mapping one or more selected `cases.json` `expected` IDs to different natural requests, not new answers. Only aggregate results go to `report.json`. A label-only pass says nothing about paraphrases or real UI performance. For a supervised pilot compare the same synthetic tasks with and without memory, including a moved field and a wrong subject. Measure correct results, abstentions, time, tool calls and human interventions separately.
+
+The speech model's GPU request is not evidence of utilization. The launcher checks only its newly appended, bounded startup output for llama.cpp's reported layer count and positive CUDA device model buffer (not host memory). No current marker means unknown. The receipt records the latest classifier launch snapshot, not per-request utilization. The separately owned embedding runtime requests CPU (`-ngl 0`); an existing endpoint is unknown. `capacity.measured.build.speech_matching` is inclusive; `speech_embedding` is also included in `embedding`. Do not add these overlapping timers.

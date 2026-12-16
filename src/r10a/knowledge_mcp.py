@@ -13,6 +13,12 @@ STRING={'type':'string'}
 LIMIT={'type':'integer','minimum':1,'maximum':8,'default':5}
 TOOLS=[
     ('r10_knowledge_status','Read the published revision, model identities and the latest raw recording date for timeline access.',schema()),
+    ('r10_prepare_task','Start here for a compact review of one nightly task. Pass the human request; optionally '
+     'a non-secret subject copied from both the request and current screen, not a guessed term. '
+     'Only review_candidate returns arguments for r10_get_procedure and before/after r10_get_evidence. '
+     'All other states: stop and clarify. Never authorizes execution or verifies the current screen.',
+     schema({'query':{'type':'string','minLength':1,'maxLength':4000},
+             'screen_anchor':{'type':'string','minLength':2,'maxLength':100}},['query'])),
     ('r10_search_memory','Retrieve relevant recorded nodes and procedures using the fixed local 768-dimensional index. '
      'For work just recorded, use mode=recent to match visible words in the latest 256 saved observations even before '
      'indexing or organisation. recent_recording.timeline supplies the date for reading the demonstration when its '
@@ -77,10 +83,15 @@ class KnowledgeMCP:
             if 'enum' in prop and value not in prop['enum']:raise ValueError('Invalid '+key)
             if kind=='integer' and (value<prop.get('minimum',value) or value>prop.get('maximum',value)):raise ValueError('Out of range: '+key)
             if kind=='string' and not prop.get('minLength',0)<=len(value)<=prop.get('maxLength',len(value)):raise ValueError('Invalid length: '+key)
-        method={'r10_knowledge_status':'status','r10_search_memory':'search','r10_get_procedure':'procedure',
+        method={'r10_knowledge_status':'status',
+                'r10_search_memory':'search','r10_get_procedure':'procedure',
                 'r10_get_node':'node','r10_get_evidence':'evidence','r10_get_timeline':'timeline',
-                'r10_submit_feedback':'submit_feedback','r10_get_feedback':'get_feedback'}[name]
-        result=getattr(self.reader,method)(**arguments)
+                'r10_submit_feedback':'submit_feedback','r10_get_feedback':'get_feedback'}.get(name)
+        if name=='r10_prepare_task':
+            from .task_review import prepare_task
+            result=prepare_task(self.reader,**arguments)
+        else:
+            result=getattr(self.reader,method)(**arguments)
         if name=='r10_knowledge_status':
             result.update(read_only=False,original_databases_read_only=True,
                           feedback_writable=True,write_scope='feedback.sqlite3 only')
@@ -99,7 +110,7 @@ class KnowledgeMCP:
         result=None
         if method=='initialize':
             result={'protocolVersion':'2025-03-26','capabilities':{'tools':{'listChanged':False}},
-                    'serverInfo':{'name':'r10-knowledge','version':'1.2.0'},'instructions':GUIDANCE}
+                    'serverInfo':{'name':'r10-knowledge','version':'1.3.0'},'instructions':GUIDANCE}
         elif method=='ping':result={}
         elif method=='tools/list':
             result={'tools':[{'name':n,'description':d,'inputSchema':s,

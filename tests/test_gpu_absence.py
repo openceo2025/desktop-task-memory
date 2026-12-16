@@ -355,3 +355,44 @@ def test_probe_failure_for_lack_of_a_gpu_is_marked_as_waiting(unplugged, monkeyp
     c.selector.up = lambda: any(s.process for s in FakeServer.instances if s.url == c.selector.url)
     c.probe_connections()
     assert c.model['status'] == 'ready' and c.model['device'] == 'gpu'
+
+
+@pytest.mark.parametrize('lines,expected', [
+    ('',{}),
+    ('load_tensors: offloading 5 repeating layers to GPU',{}),
+    ('llm_load_tensors: offloaded 0/5 layers to GPU',dict(gpu_layers=0,total_layers=5,cuda_model_buffer=False)),
+    ('load_tensors: offloaded 6/5 layers to GPU',{}),
+    ('load_tensors: offloaded 2/5 layers to GPU\nload_tensors: offloaded 5/5 layers to GPU',{}),
+    ('load_tensors: offloaded 2/5 layers to GPU\nload_tensors: CUDA_Host model buffer size = 5.00 MiB',
+     dict(gpu_layers=2,total_layers=5,cuda_model_buffer=False)),
+    ('0.00.123 I load_tensors: offloaded 5/5 layers to GPU\nload_tensors:  CUDA0 model buffer size =  5.25 MiB',
+     dict(gpu_layers=5,total_layers=5,cuda_model_buffer=True)),
+])
+def test_model_only_records_layer_and_buffer_markers_from_this_launch(tmp_path,monkeypatch,lines,expected):
+    from r10a.runtime_evidence import offload_text, start_measured
+    found = assets(tmp_path)
+    directory = tmp_path/'gpu'
+    directory.mkdir()
+    log = directory/'llama-server.log'
+    log.write_bytes(b'load_tensors: offloaded 9/9 layers to GPU\nload_tensors: CUDA0 model buffer size = 99 MiB\n')
+    def popen(command,stdout,**kwargs):
+        stdout.write((lines+'\nPRIVATE_STRING\n').encode())
+        stdout.flush()
+        return FakeProcess()
+    def health(self):
+        if not server.process:
+            raise ModelUnavailable('no server')
+        return {'model_path':found['model']}
+    monkeypatch.setattr('r10a.model.subprocess.Popen',popen)
+    monkeypatch.setattr(LocalSelector,'health',health)
+    server = LocalModelServer(directory,assets=found,gpu_check=lambda:(True,''))
+    start_measured(server,timeout=1)
+    assert server.offload == expected
+    assert 'PRIVATE' not in offload_text(server.offload)
+    assert ('CUDAモデル領域あり' in offload_text(server.offload)) == expected.get('cuda_model_buffer', False)
+    server.close()
+    # An unrelated listener answering health on the same port is never owned.
+    external = LocalModelServer(directory,assets=found,gpu_check=lambda:(True,''))
+    monkeypatch.setattr(LocalSelector,'health',lambda self:{'model_path':found['model']})
+    assert not start_measured(external,timeout=1)['owned']
+    assert not getattr(external,'offload',{})
