@@ -1349,6 +1349,7 @@ class Controller:
         finally: self._model_probe_lock.release()
 
     def _probe_connections(self):
+        from .runtime_evidence import start_measured
         if self.done.is_set(): return
         url = self.selector.url
         try:
@@ -1366,7 +1367,7 @@ class Controller:
                 try:
                     if self.server is None: self.server=LocalModelServer(self.data_dir/'model')
                     self.model={'status':'starting','detail':'既存CPU接続を保持してGPU接続を準備しています','url':self.server.url}
-                    self.server.start()
+                    start_measured(self.server)
                     if self.done.is_set(): self.server.close(); return
                     available={'url':self.server.url}
                 except Exception:
@@ -1378,7 +1379,7 @@ class Controller:
                 try:
                     if self.server is None: self.server=LocalModelServer(self.data_dir/'model')
                     self.model={'status':'starting','detail':'ローカルSLMを起動しています','url':url}
-                    self.server.start()
+                    start_measured(self.server)
                     if self.done.is_set(): self.server.close(); return
                     self.selector.url=self.server.url; url=self.server.url
                     props=self.selector.health()
@@ -1402,6 +1403,8 @@ class Controller:
                 return
             self.model={'status':'ready','detail':str(props.get('model_alias') or props.get('model_path') or 'local llama.cpp')+' / 試験推論OK',
                         'url':url,'inference_verified':True,'probe':probe,'device':self._model_device(url)}
+            if self.model['device']=='gpu':
+                self.model['offload'] = getattr(self.server,'offload',{})
             self._model_failures=0
             if self._learning_model_ready():
                 self._learning_model_generation+=1
@@ -2840,7 +2843,9 @@ class Controller:
                     embedder=self.embedder,ocr=self.ocr,start_embedding=self.auto_model,
                     learn_explanations=self.preferences.get('learn_explanations',True),
                     voice_selector=self.selector,voice_device=lambda:self.model.get('device')
-                    if self.model.get('status')=='ready' else None,readers=readers,seconds=seconds,**arguments)
+                    if self.model.get('status')=='ready' else None,
+                    voice_offload=lambda:self.model.get('offload',{}),
+                    readers=readers,seconds=seconds,**arguments)
                 if report['state']=='complete' and report['publication']==list(self.knowledge.publication_head()):
                     document=self.knowledge.read_revision()
                     self.knowledge_status={**document['report'],'revision_id':document['revision_id']}
