@@ -10,33 +10,45 @@ from .brand import APP_NAME
 
 
 class KnowledgeWindow:
-    def __init__(self,root,load_revision,show_evidence):
+    def __init__(self,root,load_revision,show_evidence,*,geometry=None):
         self.window=tk.Toplevel(root)
         self.window.title(f'{APP_NAME} · 整理した知識と元の記録')
-        self.window.geometry('920x660')
+        self.window.geometry(geometry or '820x620')
         self.load_revision,self.show_evidence=load_revision,show_evidence
         self.items={};self.document={};self.revision_ids=[]
-        header=ttk.Frame(self.window,padding=12);header.pack(fill='x')
-        ttk.Label(header,text='保存した知識の版').pack(side='left')
-        self.version=ttk.Combobox(header,state='readonly',width=70)
-        self.version.pack(side='left',padx=10)
+        from .workspace_layout import Flow, wrap
+        header=ttk.Frame(self.window,padding=(10,7));header.pack(fill='x')
+        ttk.Label(header,text='閲覧する公開版').pack(anchor='w')
+        self.version=ttk.Combobox(header,state='readonly',width=18)
+        self.version.pack(fill='x',pady=(3,0))
         self.version.bind('<<ComboboxSelected>>',lambda event:self.load_revision(self.revision_ids[self.version.current()]))
-        self.summary=ttk.Label(self.window,wraplength=880,padding=12)
+        self.summary=wrap(ttk.Label(self.window,padding=(10,3)),24)
         self.summary.pack(fill='x')
-        body=ttk.Frame(self.window,padding=12);body.pack(fill='both',expand=True)
-        self.tree=ttk.Treeview(body,show='tree',selectmode='browse',height=10)
-        self.tree.column('#0',width=390)
-        scroll=ttk.Scrollbar(body,orient='vertical',command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scroll.set)
-        self.tree.pack(side='left',fill='both',expand=True);scroll.pack(side='left',fill='y')
-        self.details=tk.Text(body,width=48,wrap='word',padx=12,pady=12,state='disabled')
-        self.details.pack(side='left',fill='both',expand=True,padx=(12,0))
+        footer=Flow(self.window)
+        footer.pack(side='bottom',fill='x',padx=10,pady=4)
+        self.before=footer.add(ttk.Button(footer,text='操作前の画像',command=lambda:self._image(False),state='disabled'))
+        self.after=footer.add(ttk.Button(footer,text='結果の画像',command=lambda:self._image(True),state='disabled'))
+        footer.add(ttk.Button(footer,text='閉じる',command=self.window.destroy))
+        # Vertical split fits a compact display and keeps both provenance
+        # panes independently scrollable; no fixed-width hidden panel.
+        body=ttk.PanedWindow(self.window,orient='vertical')
+        body.pack(fill='both',expand=True,padx=10,pady=4)
+        library=ttk.Frame(body);body.add(library,weight=2)
+        self.tree=ttk.Treeview(library,show='tree',selectmode='browse',height=4)
+        self.tree.column('#0',width=240,minwidth=90)
+        scroll=ttk.Scrollbar(library,orient='vertical',command=self.tree.yview)
+        hscroll=ttk.Scrollbar(library,orient='horizontal',command=self.tree.xview)
+        self.tree.configure(yscrollcommand=scroll.set,xscrollcommand=hscroll.set)
+        hscroll.pack(side='bottom',fill='x')
+        scroll.pack(side='right',fill='y')
+        self.tree.pack(fill='both',expand=True)
+        detail=ttk.Frame(body);body.add(detail,weight=3)
+        self.details=tk.Text(detail,width=20,height=3,wrap='word',padx=9,pady=7,state='disabled')
+        scroll=ttk.Scrollbar(detail,orient='vertical',command=self.details.yview)
+        self.details.configure(yscrollcommand=scroll.set)
+        scroll.pack(side='right',fill='y')
+        self.details.pack(fill='both',expand=True)
         self.tree.bind('<<TreeviewSelect>>',self._selected)
-        footer=ttk.Frame(self.window,padding=12);footer.pack(fill='x')
-        self.before=ttk.Button(footer,text='元の操作前画像を見る',command=lambda:self._image(False),state='disabled')
-        self.after=ttk.Button(footer,text='元の結果画像を見る',command=lambda:self._image(True),state='disabled')
-        self.before.pack(side='left');self.after.pack(side='left',padx=8)
-        ttk.Label(footer,text='閲覧している版への切替・PC操作は行いません。').pack(side='right')
 
     def show(self,payload):
         self.document=payload.get('document') or {}

@@ -310,14 +310,10 @@ class App:
         self.root.configure(bg=COLORS["bg"])
         # × only puts the window away; R10 keeps running and says so.
         self.root.protocol("WM_DELETE_WINDOW", self._hide_window)
-        data_dir = getattr(controller, "data_dir", None)
-        self._view_prefs_path = Path(data_dir) / "ui-view.json" if data_dir else None
-        self._view_prefs = self._load_view_prefs()
         self._home: dict[str, Any] = {}
-        self._details_shown = False
         self.commands = CommandQueue(controller)
         from .ui_snapshot import SnapshotWorker
-        self.snapshot_worker=SnapshotWorker(getattr(controller,'display_snapshot',controller.snapshot))
+        self.snapshot_worker=SnapshotWorker(self._workspace_snapshot)
         self._last_live_state=None
         self._last_render_second=None
         self.overlay = AttentionOverlay(self.root)
@@ -357,8 +353,7 @@ class App:
         self.node_approval = tk.BooleanVar(value=False)
         self._styles()
         self._build()
-        self._set_details(bool(self._view_prefs.get("details", False)), save=False)
-        self.root.bind("<Control-Return>", lambda event: self._request())
+        self.root.bind("<Control-Return>", self._shortcut_request)
         self.root.bind("<Configure>", self._schedule_own_region, add="+")
         self.root.bind("<Unmap>", self._unmapped, add="+")
         self.root.bind("<Map>", self._mapped, add="+")
@@ -377,6 +372,10 @@ class App:
                         bordercolor=COLORS["line"], lightcolor=COLORS["line"], darkcolor=COLORS["line"], padding=(10, 7), focusthickness=1)
         style.map("TButton", background=[("active", COLORS["line"])],
                   foreground=[("disabled", "#6e7d8b")])
+        style.configure("NavActive.TButton", background="#294945", foreground=COLORS["accent"])
+        style.map("NavActive.TButton", background=[("active", "#365d54")])
+        style.configure("AtlasLink.TButton", background="#243a5a", foreground="#b4d9ff")
+        style.map("AtlasLink.TButton", background=[("active", "#315281")])
         style.configure("Accent.TButton", background=COLORS["accent"], foreground=COLORS["black"])
         style.map("Accent.TButton", background=[("disabled", COLORS["card"]), ("active", "#a3ecd7")],
                   foreground=[("disabled", COLORS["muted"]), ("!disabled", COLORS["black"])])
@@ -405,6 +404,8 @@ class App:
         style.map("Treeview", background=[("selected", "#355b6a")])
         style.configure("Vertical.TScrollbar", background=COLORS["line"], troughcolor=COLORS["bg"], borderwidth=0)
         style.configure("Horizontal.TScrollbar", background=COLORS["line"], troughcolor=COLORS["bg"], borderwidth=0)
+        style.configure("Horizontal.TProgressbar",background=COLORS["blue"],troughcolor=COLORS["bg"],
+                        bordercolor=COLORS["line"],lightcolor=COLORS["blue"],darkcolor=COLORS["blue"])
 
     @staticmethod
     def _label(parent: tk.Misc, text: str, *, muted: bool = False, size: int = 10,
@@ -417,31 +418,6 @@ class App:
     def _panel(parent: tk.Misc, **kwargs: Any) -> tk.Frame:
         return tk.Frame(parent, bg=COLORS["panel"], **kwargs)
 
-    def _scroll_panel(self, parent: tk.Frame) -> tk.Frame:
-        canvas = tk.Canvas(parent, bg=COLORS["panel"], highlightthickness=0, width=260, height=350)
-        scroll = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
-        canvas.configure(yscrollcommand=scroll.set)
-        canvas.pack(side="left", fill="both", expand=True)
-        body = self._panel(canvas)
-        window = canvas.create_window((0, 0), window=body, anchor="nw")
-
-        def resized(event: tk.Event | None = None) -> None:
-            if body.winfo_width()!=canvas.winfo_width():
-                # A later label/text size request can enlarge the embedded
-                # frame without a canvas resize event. Reapply its fixed width.
-                canvas.itemconfigure(window,width=0)
-                canvas.itemconfigure(window,width=canvas.winfo_width())
-            canvas.configure(scrollregion=canvas.bbox("all"))
-            if body.winfo_reqheight() > canvas.winfo_height() + 2:
-                if not scroll.winfo_ismapped():
-                    scroll.pack(side="right", fill="y")
-            elif scroll.winfo_ismapped():
-                scroll.pack_forget()
-
-        body.bind("<Configure>", resized)
-        canvas.bind("<Configure>", lambda event: (canvas.itemconfigure(window, width=event.width), resized()))
-        return body
-
     @staticmethod
     def _text(parent: tk.Misc, **kwargs: Any) -> tk.Text:
         return tk.Text(parent, bg=COLORS["bg"], fg=COLORS["text"], insertbackground=COLORS["accent"],
@@ -450,327 +426,370 @@ class App:
                        highlightcolor=COLORS["accent"], padx=10, pady=9,
                        wrap="word", font=(FONT, 10), **kwargs)
 
+    ROUTES = (
+        ("home", "状況"), ("request", "依頼"), ("history", "履歴"),
+        ("graph", "手順"), ("organize", "整理"), ("settings", "設定"),
+    )
+
     def _build(self) -> None:
-        header = tk.Frame(self.root, bg=COLORS["bg"], padx=20, pady=10)
-        header.pack(fill="x")
-        self._label(header, APP_NAME, size=22, bold=True).pack(side="left", anchor="n")
-        self.readiness_label=tk.Label(header,text='モデルを準備しています…',anchor='w',justify='left',
-            bg=COLORS['bg'],fg=COLORS['yellow'],padx=16,pady=3,wraplength=520,font=(FONT,9))
-        self.readiness_label.pack(side='left',anchor='n')
-        self.count_label = self._label(header, "記憶 0  ·  接続 0", muted=True, size=9,
-                                       justify="right", wraplength=430)
-        self.count_label.pack(side="right", anchor="n")
-        self._build_home()
-        self.footer = tk.Frame(self.root, bg=COLORS["bg"])
-        self.footer.pack(side="bottom", fill="x", padx=20, pady=(6, 9))
-        self.notice = self._label(self.footer, "", muted=True, anchor="w", justify="left", wraplength=430)
-        self.notice.pack(side="left", fill="x", expand=True)
-        ttk.Button(self.footer, text="アプリを終了", command=self._request_quit).pack(side="right")
-        self.details_button = ttk.Button(self.footer, text="詳しい操作 ▾", command=self._toggle_details)
-        self.details_button.pack(side="right", padx=6)
-        ttk.Button(self.footer, text="使い方", command=self._help).pack(side="right")
-        self._build_details()
+        """One page per job. The header, navigation, and safety rail stay put."""
+        from .workspace_layout import Page
 
-    def _build_home(self) -> None:
-        """The always-visible card: one state, the next button and its helpers."""
-        home = self._panel(self.root, padx=18, pady=12)
-        home.pack(fill="x", padx=16)
+        header = tk.Frame(self.root, bg=COLORS["bg"], padx=16, pady=8)
+        header.grid(row=0, column=0, sticky="ew")
+        header.columnconfigure(0, weight=1)
+        self._label(header, APP_NAME, size=14, bold=True).grid(row=0, column=0, sticky='w')
+        self.header_state = self._label(header, "●  準備しています", muted=True, size=9, bold=True)
+        self.header_state.grid(row=0, column=1, sticky='e')
+        nav = tk.Frame(self.root, bg=COLORS["bg"], padx=12, pady=3)
+        nav.grid(row=1, column=0, sticky="ew")
+        self.nav_buttons = {}
+        for column, (key, name) in enumerate(self.ROUTES):
+            nav.columnconfigure(column, weight=1, uniform="page")
+            control = ttk.Button(nav, text=name, width=3, command=lambda route=key:self._show_page(route))
+            control.grid(row=0, column=column, sticky="ew", padx=3)
+            self.nav_buttons[key]=control
+        nav.columnconfigure(len(self.ROUTES),weight=1,uniform="page")
+        self.nav_atlas_button=ttk.Button(nav,text='地図',style='AtlasLink.TButton',width=3,command=self._open_atlas)
+        self.nav_atlas_button.grid(row=0,column=len(self.ROUTES),sticky='ew',padx=3)
+        self.root.bind('<Alt-Key-7>',lambda event:self._open_atlas(),add='+')
+        self.alert = tk.Frame(self.root, bg=COLORS["warn_bg"], padx=14, pady=4)
+        self.alert_text = self._label(self.alert, "", size=9, anchor='w')
+        self.alert_text.pack(side='left', fill='x', expand=True)
+        self.alert_link = ttk.Button(self.alert, text="次の操作を見る", command=lambda:self._show_page('request'))
+        self.alert_link.pack(side='right')
+        self.main_workspace = tk.Frame(self.root, bg=COLORS['bg'])
+        self.main_workspace.grid(row=3,column=0,sticky="nsew")
+        self.root.columnconfigure(0,weight=1)
+        self.root.rowconfigure(3,weight=1)
+        self.pages = {name: Page(self.main_workspace, COLORS['bg']) for name, _ in self.ROUTES}
+        footer = self.footer = tk.Frame(self.root, bg=COLORS["bg"], padx=12, pady=5)
+        footer.grid(row=4,column=0,sticky='ew')
+        footer.columnconfigure(0,weight=1)
+        self.notice = self._label(footer, "ローカルの記録。× は最小化します。", muted=True, anchor="w", size=9)
+        self.notice.grid(row=0,column=0,sticky='ew',padx=(4,8))
+        self.footer_help = ttk.Button(footer,text="使い方",command=self._help)
+        self.footer_help.grid(row=0,column=1,padx=3)
+        self.footer_off = ttk.Button(footer,text="完全オフ",command=self._off)
+        self.footer_off.grid(row=0,column=2,padx=3)
+        self.footer_stop = ttk.Button(footer,text="停止 F12",style="Danger.TButton",command=self._stop)
+        self.footer_quit = ttk.Button(footer,text="アプリを終了",command=self._request_quit)
+        self.footer_quit.grid(row=0,column=3,padx=3)
+        self._build_home(self.pages['home'].body)
+        self._build_request(self.pages['request'].body)
+        self._build_history(self.pages['history'].body)
+        self._build_graph(self.pages['graph'].body)
+        self._build_organize(self.pages['organize'].body)
+        self._build_settings(self.pages['settings'].body)
+        self._active_page = None
+        self._show_page('home',refresh=False)
+        for token in ('<MouseWheel>','<Button-4>','<Button-5>'):
+            self.root.bind(token,self._page_wheel,add='+')
+        self.root.bind('<FocusIn>',self._page_focus,add='+')
+        for index, (key, _) in enumerate(self.ROUTES, 1):
+            self.root.bind(f'<Alt-Key-{index}>',lambda event, route=key:self._show_page(route),add='+')
+        # Fit the physical work area, not a fixed 1,100 px minimum. Lower
+        # controls remain reachable through each page's vertical scrollbar.
+        left,top,right,bottom=self._work_area()
+        self.root.minsize(min(540,max(220,right-left)),min(355,max(200,bottom-top)))
+        self.root.geometry(self._fit_work_area('940x668'))
+
+    def _page_wheel(self, event):
+        page=self.pages.get(self._active_page)
+        if page:
+            return page.mousewheel(event)
+
+    def _page_focus(self, event):
+        page=self.pages.get(self._active_page)
+        if page and page.belongs(event.widget):
+            page.bring_focus(event.widget)
+
+    def _workspace_snapshot(self):
+        # Called off the Tk thread. The route is just a Python string.
+        home=getattr(self.controller,'home_snapshot',None)
+        if home and getattr(self,'_active_page','home') in (None,'home'):
+            return home()
+        return getattr(self.controller,'display_snapshot',self.controller.snapshot)()
+
+    def _show_page(self,key,*,refresh=True):
+        if key not in self.pages or key==self._active_page:
+            return
+        if self._active_page:
+            self.pages[self._active_page].pack_forget()
+            self.nav_buttons[self._active_page].configure(style='TButton')
+        self._active_page=key
+        self.pages[key].pack(fill='both',expand=True)
+        self.nav_buttons[key].configure(style='NavActive.TButton')
+        if not refresh:
+            return
+        names={'history':('preview','timeline'),'graph':('graph',),'request':('messages','candidates'),
+               'settings':('connections',),'organize':('trash','business')}
+        for name in names.get(key,()):self._signatures.pop(name,None)
+        self.snapshot_worker.wake()
+        if self.snapshot:self.root.after_idle(lambda: not self.closed and self._render(self.snapshot))
+
+    def _shortcut_request(self,event):
+        if self._active_page=='request':
+            self._request()
+            return 'break'
+
+    @staticmethod
+    def _body_label(parent, text, *, muted=True, size=10, bold=False):
+        from .workspace_layout import wrap
+        return wrap(App._label(parent,text,muted=muted,size=size,bold=bold,anchor='w',justify='left'),
+                    7)
+
+    def _section(self,parent,title=None):
+        frame=self._panel(parent,padx=14,pady=10,highlightbackground=COLORS['line'],highlightthickness=1)
+        frame.pack(fill='x',pady=(0,11))
+        if title:self._body_label(frame,title,muted=False,size=12,bold=True).pack(fill='x',pady=(0,6))
+        return frame
+
+    def _actions(self,parent, controls, *, pady=(4,0)):
+        from .workspace_layout import Flow
+        frame=Flow(parent,bg=parent.cget('bg'))
+        frame.pack(fill='x',pady=pady)
+        for text, action in controls:
+            frame.add(ttk.Button(frame,text=text,command=action))
+        return frame
+
+    def _build_home(self, body) -> None:
+        from .workspace_layout import Flow, wrap
+        home = self._section(body)
         self.home = home
-        top = self._panel(home)
-        top.pack(fill="x")
-        self.home_dot = tk.Canvas(top, width=20, height=20, bg=COLORS["panel"], highlightthickness=0)
-        self.home_dot.pack(side="left", padx=(0, 8))
-        self.home_title = self._label(top, "接続中", size=18, bold=True)
-        self.home_title.pack(side="left")
-        self.home_detail = self._label(home, "", muted=True, justify="left", anchor="w", wraplength=700)
-        self.home_detail.pack(fill="x", pady=(6, 0))
-        self.home_warning = tk.Label(home, text="", anchor="w", justify="left", bg=COLORS["warn_bg"],
-                                     fg=COLORS["yellow"], padx=10, pady=6, wraplength=680, font=(FONT, 10))
-        self.home_buttons = self._panel(home)
-        self.home_buttons.pack(fill="x", pady=(10, 0))
-        self.primary_button = ttk.Button(self.home_buttons, text="記録を開始", style="Primary.TButton",
-                                         command=self._primary_action)
-        self.primary_button.pack(side="left")
-        # The company checklist calls this button by its label; keep the old name too.
-        self.recording_button = self.primary_button
-        self.secondary_frame = self._panel(self.home_buttons)
-        self.secondary_frame.pack(side="left", padx=(10, 0))
-        self.status_label = tk.Label(home, text="日常の操作を観察する準備をしています。", anchor="w", justify="left",
-                                     bg=COLORS["panel"], fg=COLORS["muted"], wraplength=700, font=(FONT, 9))
-        self.status_label.pack(fill="x", pady=(10, 0))
-        self.execution_label=tk.Label(home,text='',anchor='w',justify='left',
-            bg=COLORS['card'],fg=COLORS['yellow'],padx=14,pady=9,wraplength=680)
-        self.organization_holder = tk.Frame(home, bg=COLORS['panel'])
+        self._label(home,"01  /  記録と現在の状態",size=9,bold=True,muted=True).pack(anchor='w')
+        self.home_title = self._body_label(home,"準備しています",muted=False,size=21,bold=True)
+        self.home_title.pack(fill="x",pady=(2,0))
+        self.primary_button=ttk.Button(home,text="記録を開始",style="Primary.TButton",command=self._primary_action)
+        self.primary_button.pack(anchor='w',pady=(8,2))
+        self.recording_button=self.primary_button
+        self.home_detail=self._body_label(home,"")
+        self.home_detail.pack(fill="x",pady=(4,0))
+        self.secondary_frame=Flow(home,bg=COLORS['panel'])
+        self.secondary_frame.pack(fill='x',pady=(7,0))
+        self.home_warning=wrap(tk.Label(home,text="",anchor='w',justify='left',bg=COLORS['warn_bg'],
+                                       fg=COLORS['yellow'],padx=7,pady=3,font=(FONT,9)),20)
+        self.execution_label=self._body_label(home,"",muted=False)
+        self.organization_holder = self._panel(body)
         self.organization_holder.pack(fill='x')
-        self.organization_card = tk.Frame(self.organization_holder, bg=COLORS['card'], padx=14, pady=10)
-        self.organization_title = self._label(self.organization_card, '', size=12, bold=True)
-        self.organization_title.pack(anchor='w')
-        self.organization_detail = self._label(self.organization_card, '', wraplength=660, justify='left')
-        self.organization_detail.pack(anchor='w', pady=4)
-        self.organization_elapsed = self._label(self.organization_card, '', muted=True)
-        self.organization_elapsed.pack(anchor='w')
+        self.organization_card = self._panel(self.organization_holder, padx=14, pady=9,
+                                             highlightbackground=COLORS['line'],highlightthickness=1)
+        self.organization_title = self._body_label(self.organization_card, '', muted=False, size=12, bold=True)
+        self.organization_title.pack(fill='x')
+        self.organization_detail = self._body_label(self.organization_card, '')
+        self.organization_detail.pack(fill='x',pady=(3,0))
+        self.organization_elapsed = self._body_label(self.organization_card, '',size=9)
+        self.organization_elapsed.pack(fill='x')
         self.organization_bar = ttk.Progressbar(self.organization_card, mode='indeterminate')
-        self._organization_animating = False
+        self._organization_animating=False
+        metric_section = self._section(body,"今回の記録")
+        metrics=self._panel(metric_section)
+        metrics.pack(fill='x')
+        self.home_metrics = {}
+        for column,(key,label) in enumerate((("saved","保存した操作"),("voice","マイク"),("published","整理した知識"))):
+            pane = self._panel(metrics)
+            pane.grid(row=1,column=column,sticky='nsew',padx=(0,7))
+            metrics.columnconfigure(column,weight=1,uniform='metric')
+            value=self._body_label(pane,"—",muted=False,bold=True,size=12)
+            value.pack(fill='x')
+            self._body_label(pane,label,size=8).pack(fill='x')
+            self.home_metrics[key]=value
+        self.atlas_button=ttk.Button(metric_section,text="記憶マップを開く",style="AtlasLink.TButton",command=self._open_atlas)
+        self.atlas_button.pack(anchor='w',pady=(6,0))
+        self.atlas_hint=self._body_label(metric_section,"画面・音声・操作の証拠を、このPCだけで閲覧します。",size=9)
+        self.atlas_hint.pack(fill='x',pady=(4,0))
 
-    # The details keep at least this height; a shorter window scrolls them
-    # instead of squeezing the panels until their buttons disappear.
-    DETAILS_MIN_HEIGHT = 660
-
-    def _scrolling_details(self) -> tk.Frame:
-        """The details as one vertically scrolling page inside ``self.details``."""
-        canvas = tk.Canvas(self.details, bg=COLORS["bg"], highlightthickness=0)
-        scroll = ttk.Scrollbar(self.details, orient="vertical", command=canvas.yview)
-        canvas.configure(yscrollcommand=scroll.set)
-        canvas.pack(side="left", fill="both", expand=True)
-        body = tk.Frame(canvas, bg=COLORS["bg"])
-        window = canvas.create_window((0, 0), window=body, anchor="nw")
-
-        def fit(event: tk.Event | None = None) -> None:
-            width, height = canvas.winfo_width(), max(canvas.winfo_height(), self.DETAILS_MIN_HEIGHT)
-            canvas.itemconfigure(window, width=width, height=height)
-            canvas.configure(scrollregion=(0, 0, width, height))
-            needed = canvas.winfo_height() < self.DETAILS_MIN_HEIGHT
-            if needed and not scroll.winfo_ismapped():
-                scroll.pack(side="right", fill="y", before=canvas)
-            elif not needed and scroll.winfo_ismapped():
-                scroll.pack_forget()
-                canvas.yview_moveto(0)
-
-        def wheel(event: tk.Event) -> None:
-            widget = event.widget
-            if (not isinstance(widget, tk.Misc) or not str(widget).startswith(str(self.details))
-                    or not scroll.winfo_ismapped()):
-                return
-            # Lists, texts and other canvases scroll themselves.
-            if isinstance(widget, (tk.Text, tk.Listbox, ttk.Treeview)) or (isinstance(widget, tk.Canvas) and widget is not canvas):
-                return
-            canvas.yview_scroll(-int(event.delta / 120) or (-1 if event.delta > 0 else 1), "units")
-
-        canvas.bind("<Configure>", fit)
-        self.root.bind_all("<MouseWheel>", wheel, add="+")
-        self.details_canvas = canvas
-        return body
-
-    def _build_details(self) -> None:
-        """Everything that is not part of the daily record → save → organize flow."""
-        self.details = tk.Frame(self.root, bg=COLORS["bg"])
-        page = self._scrolling_details()
-        controls = self._panel(page, padx=14, pady=7)
-        controls.pack(fill="x", padx=16, pady=(8, 0))
-        self.mode_badge = self._label(controls, "接続中", bold=True)
-        self.mode_badge.pack(side="left", padx=(0, 12))
-        ttk.Button(controls,text='完全オフ',command=self._off).pack(side='left')
-        ttk.Button(controls, text="接続状態", command=self._connection_details).pack(side="left", padx=8)
-        settings=self._panel(page,padx=14,pady=5)
-        settings.pack(fill='x',padx=16)
-        self._label(settings,'設定',muted=True).pack(side='left',padx=(0,12))
-        ttk.Checkbutton(settings,text='起動時に記録する',variable=self.record_on_start,
-            command=lambda:self._command('set_record_on_start',self.record_on_start.get())).pack(side='left',padx=8)
-        ttk.Checkbutton(settings,text='リモート操作を記録',variable=self.remote_input,
-            command=lambda:self._command('set_remote_input',self.remote_input.get())).pack(side='left',padx=8)
-        ttk.Checkbutton(settings, text="操作ごとに承認を求める", variable=self.approval_mode,
-                        command=lambda: self._command("set_approval", self.approval_mode.get())).pack(side="left", padx=8)
-        ttk.Checkbutton(settings, text="音声を聞く", variable=self.microphone,
-                        command=lambda: self._command("set_microphone", self.microphone.get())).pack(side="left", padx=8)
-        ttk.Checkbutton(settings, text="視線表示", variable=self.show_overlay,
-                        command=self._update_overlay).pack(side="left", padx=8)
-        self.recording_label=tk.Label(page,text='',anchor='w',bg=COLORS['bg'],fg=COLORS['accent'],padx=20,pady=6,wraplength=1100,justify='left')
-        self.recording_label.pack(fill='x')
-
-        main = tk.PanedWindow(page, orient="horizontal", bg=COLORS["bg"],
-                              sashwidth=7, bd=0, opaqueresize=True)
-        left = self._panel(main, padx=14, pady=12)
-        center = self._panel(main, padx=8, pady=8)
-        right = self._panel(main, padx=14, pady=12)
-        main.add(left, minsize=255, width=300, stretch="never")
-        main.add(center, minsize=390, width=760, stretch="always")
-        main.add(right, minsize=240, width=300, stretch="never")
-        self._build_left(self._scroll_panel(left))
-        self._build_center(center)
-        self._build_right(self._scroll_panel(right))
-        self._build_timeline(page)
-        main.pack(fill="both", expand=True, padx=16)
-
-    def _build_left(self, parent: tk.Frame) -> None:
-        self._label(parent, "一緒に進める", size=13, bold=True).pack(anchor="w")
-        self._label(parent, "普段どおり操作すると、記憶がつながります。", muted=True,
-                    wraplength=265, justify="left").pack(fill="x", pady=(6, 12))
-        self.goal_input = self._text(parent, height=3)
-        self.goal_input.pack(fill="x")
-        self.goal_input.insert("1.0", "")
-        self._label(parent, "してほしいことを入力  ·  Ctrl + Enter", muted=True, size=9).pack(anchor="w", pady=4)
-        run_row = tk.Frame(parent, bg=COLORS["panel"])
-        run_row.pack(fill="x", pady=(2, 12))
-        self.run_button = ttk.Button(run_row, text="依頼して開始", style="Accent.TButton", command=self._request)
-        self.run_button.pack(side="left", fill="x", expand=True)
-        self.variables_button = ttk.Button(run_row, text="変数", command=self._edit_variables)
-        self.variables_button.pack(side="right", padx=(5, 0))
-        self.goal_label = self._label(parent, "現在の目的はありません", muted=True, justify="left", wraplength=265, anchor="w")
-        self.goal_label.pack(fill="x", pady=(0, 8))
-        self.conversation = self._text(parent, height=5, state="disabled")
-        self.conversation.pack(fill="both", expand=True)
-        self.message_input = ttk.Entry(parent)
-        self.message_input.pack(fill="x", pady=(8, 4))
-        self.message_input.bind("<Return>", lambda event: self._send_message())
-        ttk.Button(parent, text="助言・目的の変更を伝える", command=self._send_message).pack(fill="x")
-        voice_row=tk.Frame(parent,bg=COLORS['panel'])
-        voice_row.pack(fill='x',pady=(4,0))
-        ttk.Button(voice_row,text='発話を確認・修正',command=self._review_utterance).pack(side='left',fill='x',expand=True)
-        ttk.Button(voice_row,text='区切りを保存（記録は続行）',command=lambda:self._command('finish_demonstration')).pack(side='right')
-        self.demonstration_label=self._label(parent,'説明は後からでも保存できます。記憶の整理で過去の画面と照合します。',muted=True,wraplength=265,justify='left')
-        self.demonstration_label.pack(fill='x',pady=4)
-        self._label(parent, "今の操作列に名前をつける", muted=True, size=9).pack(anchor="w", pady=(13, 5))
-        task_row = tk.Frame(parent, bg=COLORS["panel"])
-        task_row.pack(fill="x")
-        self.task_name = ttk.Entry(task_row)
-        self.task_name.pack(side="left", fill="x", expand=True)
-        ttk.Button(task_row, text="覚える", command=self._mark_task).pack(side="right", padx=(5, 0))
-
-    def _build_center(self, parent: tk.Frame) -> None:
-        self.tabs = ttk.Notebook(parent)
-        self.tabs.pack(fill="both", expand=True)
-        live = self._panel(self.tabs, padx=12, pady=10)
-        graph = self._panel(self.tabs, padx=10, pady=10)
-        memory = self._panel(self.tabs, padx=12, pady=10)
-        self.tabs.add(live, text="いま見ている画面")
-        self.tabs.add(graph, text="手続きのグラフ")
-        self.tabs.add(memory, text="記憶の整理")
-        self.preview_title = self._label(live, "メインモニターの観察", bold=True)
-        self.preview_title.pack(anchor="w", pady=(0, 7))
-        self.preview = tk.Canvas(live, bg=COLORS["bg"], highlightthickness=0, height=1)
-        self.preview.pack(fill="both", expand=True)
-        self.preview.bind("<Configure>", lambda event: self._schedule_preview())
-        self.preview_caption = self._label(live, "画面が届くと、ここに表示します。", muted=True,
-                                           wraplength=600, justify="left", anchor="w")
-        self.preview_caption.pack(fill="x", pady=(8, 0))
-        ttk.Button(live, text="最新の観察に戻る", command=self._return_live).pack(anchor="e", pady=(8, 0))
-        graph_bar = tk.Frame(graph, bg=COLORS["panel"])
-        graph_bar.pack(fill="x", pady=(0, 6))
-        self.graph_caption = self._label(graph_bar, "操作がノードに、順序が矢印になります。", muted=True, size=9)
-        self.graph_caption.pack(side="left")
-        ttk.Button(graph_bar, text="＋", width=3, command=lambda: self._zoom_graph(1.2)).pack(side="right")
-        ttk.Button(graph_bar, text="−", width=3, command=lambda: self._zoom_graph(1 / 1.2)).pack(side="right", padx=3)
-        self.route_only=tk.BooleanVar(value=False)
-        ttk.Checkbutton(graph_bar,text="今回の経路",variable=self.route_only,command=self._draw_graph).pack(side="right",padx=6)
-        self.explanations_only=tk.BooleanVar(value=False)
-        ttk.Checkbutton(graph_bar,text="説明のつながり",variable=self.explanations_only,command=self._draw_graph).pack(side="right",padx=6)
-        self.route_caption=self._label(graph,"普段の操作から、依頼に使える経路と完了の目印を探します。",muted=True,size=9,wraplength=650,justify="left")
-        self.route_caption.pack(fill="x",pady=(0,6))
-        graph_holder = tk.Frame(graph, bg=COLORS["bg"])
-        graph_holder.pack(fill="both", expand=True)
-        self.graph = tk.Canvas(graph_holder, bg=COLORS["bg"], highlightthickness=0, height=1)
-        self.graph.grid(row=0, column=0, sticky="nsew")
-        graph_holder.rowconfigure(0, weight=1)
-        graph_holder.columnconfigure(0, weight=1)
-        x_scroll = ttk.Scrollbar(graph_holder, orient="horizontal", command=self.graph.xview)
-        y_scroll = ttk.Scrollbar(graph_holder, orient="vertical", command=self.graph.yview)
-        self.graph.configure(xscrollcommand=x_scroll.set, yscrollcommand=y_scroll.set)
-        x_scroll.grid(row=1, column=0, sticky="ew")
-        y_scroll.grid(row=0, column=1, sticky="ns")
-        self.graph.bind("<ButtonPress-2>", lambda event: self.graph.scan_mark(event.x, event.y))
-        self.graph.bind("<B2-Motion>", lambda event: self.graph.scan_dragto(event.x, event.y, gain=1))
-        self._label(graph, "ノードを選択して承認フラグを編集。矢印は一方向です。", muted=True, size=9).pack(anchor="w", pady=(7, 0))
-        self.node_tree = ttk.Treeview(graph, columns=("operation", "approval"), show="headings", height=3, selectmode="browse")
-        self.node_tree.heading("operation", text="操作 / 作業の入口")
-        self.node_tree.heading("approval", text="必ず承認")
-        self.node_tree.column("operation", width=330)
-        self.node_tree.column("approval", width=75, stretch=False, anchor="center")
-        self.node_tree.pack(fill="x", pady=(8, 0))
-        self.node_tree.bind("<<TreeviewSelect>>", self._tree_node_selected)
-        edit_row = tk.Frame(graph, bg=COLORS["panel"])
-        edit_row.pack(fill="x", pady=(7, 0))
-        ttk.Button(edit_row, text="詳細編集", command=self._edit_node).pack(side="left")
-        ttk.Button(edit_row, text="矢印をつなぐ", command=self._connect_nodes).pack(side="left", padx=5)
-        ttk.Button(edit_row, text="文脈で分ける", command=self._split_node).pack(side="left")
-        ttk.Button(edit_row, text="画面条件", command=self._remember_condition).pack(side="left",padx=5)
-        ttk.Button(edit_row, text="リハーサル", command=self._rehearse).pack(side="right")
-        self._label(memory, "眠っている間に、記憶を整える", size=13, bold=True).pack(anchor="w")
-        self._label(memory, "後から話した説明を過去の画面・操作と照合し、証拠を残して記憶を整理します。\n画面を操作するリハーサルは、選んだノードから明示的に開始します。",
-                    muted=True, justify="left", wraplength=580).pack(fill="x", pady=(8, 12))
-        self.dream_button = ttk.Button(memory, text="全履歴から手順を整理", command=lambda: self._command("organize_recording"), style="Accent.TButton")
-        self.dream_button.pack(anchor="w")
-        self.dream_result = self._text(memory, height=5, state="disabled")
-        self.dream_result.pack(fill="x", pady=12)
-        rem_controls=tk.Frame(memory,bg=COLORS['panel'])
-        rem_controls.pack(fill='x',pady=5)
-        ttk.Button(rem_controls,text='REM練習を選ぶ（監視付き）',command=lambda:self._command('list_rem_tasks')).pack(side='left')
-        ttk.Button(rem_controls,text='ここを教える',command=self._point_rem).pack(side='left',padx=8)
-        ttk.Button(rem_controls,text='REM練習を終了',command=lambda:self._command('end_rem')).pack(side='left')
-        storage=tk.Frame(memory,bg=COLORS['panel']);storage.pack(fill='x',pady=5)
-        self._label(storage,'生記録は最大3日 / 保存容量上限（GB・空欄は未設定）',muted=True).pack(anchor='w',fill='x')
-        self.storage_budget=tk.StringVar(value=str(self.controller.preferences.get('storage_budget_gb') or ''))
-        ttk.Entry(storage,textvariable=self.storage_budget,width=7).pack(side='left',padx=5)
-        ttk.Button(storage,text='設定',command=lambda:self._command('set_storage_budget',self.storage_budget.get())).pack(side='left')
-        ttk.Button(storage,text='重複と保存容量を整理',command=lambda:self._command('compact_memory')).pack(side='left',padx=6)
-        ttk.Button(storage,text='選択ノードの画像マスク',command=self._edit_visual_mask).pack(side='left',padx=6)
-        self._set_text(self.dream_result, "整理の結果がここに表示されます。")
-        self.business_label=self._label(memory,"業務の記憶: 普段の操作から自動で整理します。",muted=True,wraplength=580,justify='left')
-        self.business_label.pack(fill='x',pady=(0,8))
-        self.business_details=self._text(memory,height=6,state='disabled')
-        self.business_details.pack(fill='x',pady=(0,8))
-        ttk.Button(memory,text='整理した知識と元の記録を見る',
-                   command=lambda:self._command('inspect_knowledge')).pack(anchor='w',pady=(0,8))
-        self._label(memory, "一時保管された観察画像", bold=True).pack(anchor="w", pady=(2, 6))
-        self.trash_tree = ttk.Treeview(memory, columns=("label", "reason"), show="headings", height=4, selectmode="browse")
-        self.trash_tree.heading("label", text="記憶")
-        self.trash_tree.heading("reason", text="状態")
-        self.trash_tree.column("label", width=310)
-        self.trash_tree.column("reason", width=160)
-        self.trash_tree.pack(fill="both", expand=True)
-        self.restore_button = ttk.Button(memory, text="選択した画像を復元", command=self._restore)
-        self.restore_button.pack(anchor="e", pady=(9, 0))
-        self.memory_label = self._label(memory, "作業記憶: 空", muted=True, justify="left", anchor="w", wraplength=570)
-        self.memory_label.pack(fill="x", pady=(10, 0))
-
-    def _build_right(self, parent: tk.Frame) -> None:
-        self._label(parent, "次の一手", size=13, bold=True).pack(anchor="w")
-        self.pending_label = self._label(parent, "依頼が届くと、候補がここに並びます。", muted=True,
-                                         wraplength=255, justify="left", anchor="w")
-        self.pending_label.pack(fill="x", pady=(9, 8))
-        approval_row = tk.Frame(parent, bg=COLORS["panel"])
-        approval_row.pack(fill="x", pady=(0, 9))
-        self.approve_button = ttk.Button(approval_row, text="承認して実行", style="Accent.TButton",
-                                         command=self._approve, state="disabled")
-        self.approve_button.pack(side="left", fill="x", expand=True)
-        self.reject_button = ttk.Button(approval_row, text="拒否", command=lambda: self._command("approve", False), state="disabled")
-        self.reject_button.pack(side="right", padx=(6, 0))
-        candidate_holder = tk.Frame(parent, bg=COLORS["bg"])
-        candidate_holder.pack(fill="x")
-        self.candidate_canvas = tk.Canvas(candidate_holder, bg=COLORS["bg"], highlightthickness=0, height=152, width=220)
-        self.candidate_canvas.pack(side="left", fill="x", expand=True)
-        self.candidate_scroll = ttk.Scrollbar(candidate_holder, orient="vertical", command=self.candidate_canvas.yview)
+    def _build_request(self,parent):
+        request=self._section(parent,"依頼する")
+        self.readiness_badge=self._body_label(request,"モデルを準備しています",size=9)
+        self.readiness_badge.pack(fill='x',pady=(0,5))
+        self.goal_input=self._text(request,height=3,width=30)
+        self.goal_input.pack(fill='x')
+        self._body_label(request,"目的を入力。実行の前に対象画面を開いてください。Ctrl + Enter でも開始できます。",size=9).pack(fill='x',pady=(5,1))
+        run=self._actions(request,())
+        self.run_button=run.add(ttk.Button(run,text="依頼して開始",style="Accent.TButton",command=self._request))
+        self.variables_button=run.add(ttk.Button(run,text="変数",command=self._edit_variables))
+        self.goal_label=self._body_label(request,"現在の目的はありません",size=9)
+        self.goal_label.pack(fill='x')
+        waiting=self._section(parent,"次の操作")
+        self.pending_label=self._body_label(waiting,"依頼すると候補を確認できます。")
+        self.pending_label.pack(fill='x')
+        row=self._actions(waiting,())
+        self.approve_button=row.add(ttk.Button(row,text="承認して実行",style="Accent.TButton",state='disabled',command=self._approve))
+        self.reject_button=row.add(ttk.Button(row,text="拒否",state='disabled',command=lambda:self._command('approve',False)))
+        row.add(ttk.Button(row,text="対象画面を見る",command=lambda:self._show_page('history')))
+        holder=self._panel(waiting)
+        holder.pack(fill='x')
+        self.candidate_canvas=tk.Canvas(holder,bg=COLORS['bg'],width=1,height=42,highlightthickness=0)
+        self.candidate_canvas.pack(side='left',fill='x',expand=True)
+        self.candidate_scroll=ttk.Scrollbar(holder,orient='vertical',command=self.candidate_canvas.yview)
         self.candidate_canvas.configure(yscrollcommand=self.candidate_scroll.set)
-        self.candidate_canvas.bind("<MouseWheel>", lambda event: self.candidate_canvas.yview_scroll(-int(event.delta/120), "units"))
-        self.candidate_canvas.bind("<Configure>", lambda event: self._draw_candidates())
-        self.candidate_caption = self._label(parent, "数字は候補ごとの選択確率", muted=True, size=9)
-        self.candidate_caption.pack(anchor="w", pady=(4, 12))
-        self._label(parent, "気づいたことを伝える", bold=True).pack(anchor="w")
-        feedbacks = (("OK", "ok"), ("他の候補を", "wrong"), ("惜しい", "close"), ("戻して", "undo"), ("ここ大事", "important"))
-        feedback_grid = tk.Frame(parent, bg=COLORS["panel"])
-        feedback_grid.pack(fill="x", pady=(6, 10))
-        self.feedback_buttons = []
-        for index, (label, kind) in enumerate(feedbacks):
-            button = ttk.Button(feedback_grid, text=label, command=lambda k=kind: self._feedback(k))
-            self.feedback_buttons.append(button)
-            button.grid(row=index // 3, column=index % 3, sticky="ew", padx=(0, 4), pady=(0, 4))
-        for col in range(3):
-            feedback_grid.columnconfigure(col, weight=1)
-        self.node_label = self._label(parent, "操作ノードを選択すると詳細を表示", muted=True,
-                                      wraplength=255, justify="left", anchor="w")
-        self.node_label.pack(fill="x", pady=(5, 4))
-        self.approval_check = ttk.Checkbutton(parent, text="このノードは必ず承認", variable=self.node_approval,
-                                             command=self._node_approval_changed, state="disabled")
-        self.approval_check.pack(anchor="w")
-        self.node_run_button = ttk.Button(parent, text="このノードから実行", command=self._run_selected, state="disabled")
-        self.node_run_button.pack(fill="x", pady=(6, 12))
-        self.connection_detail = "接続を確認中…"
+        self.candidate_canvas.bind('<Configure>',self._schedule_candidate_draw)
+        self.candidate_canvas.bind('<MouseWheel>',lambda event:self.candidate_canvas.yview_scroll(-int(event.delta/120),'units'))
+        self.candidate_caption=self._body_label(waiting,"候補の選択確率",size=9)
+        self.candidate_caption.pack(fill='x',pady=(4,0))
+        feedback=self._actions(waiting,())
+        self.feedback_buttons=[feedback.add(ttk.Button(feedback,text=label,command=lambda k=key:self._feedback(k)))
+                               for label,key in (("OK","ok"),("他の候補を","wrong"),("惜しい","close"),("戻して","undo"),("ここ大事","important"))]
+        conversation=self._section(parent,"会話と訂正")
+        self.conversation=self._text(conversation,height=5,width=30,state='disabled')
+        self.conversation.pack(fill='x')
+        self.message_input=ttk.Entry(conversation)
+        self.message_input.pack(fill='x',pady=(5,2))
+        self.message_input.bind("<Return>",lambda event:self._send_message())
+        self._actions(conversation,(("助言・目的の変更を伝える",self._send_message),))
+        teaching=self._section(parent,"作業への注記")
+        self.demonstration_label=self._body_label(teaching,"必要に応じて作業に名前や説明を付けられます。")
+        self.demonstration_label.pack(fill='x')
+        self._actions(teaching,(("発話を確認・修正",self._review_utterance),
+            ("区切りを保存（記録は続行）",lambda:self._command('finish_demonstration'))))
+        self.task_name=ttk.Entry(teaching)
+        self.task_name.pack(fill='x',pady=(3,0))
+        self._actions(teaching,(("記録に作業名を付ける",self._mark_task),))
+
+    def _schedule_candidate_draw(self,event):
+        width=event.width
+        if width!=getattr(self,'_candidate_width',None):
+            self._candidate_width=width
+            self.root.after_idle(lambda:not self.closed and self._active_page=='request' and self._draw_candidates())
+
+    def _build_history(self,parent):
+        live=self._section(parent,"画面と記録の履歴")
+        self.preview_title=self._body_label(live,"現在の画面",muted=False,bold=True)
+        self.preview_title.pack(fill='x',pady=(0,5))
+        self._actions(live,(("最新の観察に戻る",self._return_live),),pady=(0,0))
+        self.preview=tk.Canvas(live,bg=COLORS['bg'],width=1,height=264,highlightthickness=0)
+        self.preview.pack(fill='x')
+        self.preview.bind("<Configure>",lambda event:self._schedule_preview())
+        self.preview_caption=self._body_label(live,"記録が届くと、ここに表示します。",size=9)
+        self.preview_caption.pack(fill='x',pady=(5,0))
+        self._build_timeline(parent)
+        evidence=self._section(parent,"整理した知識")
+        self._actions(evidence,(("記憶マップを開く",self._open_atlas),
+                                ("公開版の検証を表示",lambda:self._command('inspect_knowledge'))),pady=(0,0))
+
+    def _build_graph(self,parent):
+        graph=self._section(parent,"手順のグラフ")
+        tool=self._actions(graph,(("拡大 ＋",lambda:self._zoom_graph(1.2)),("縮小 −",lambda:self._zoom_graph(1/1.2))),pady=(0,0))
+        self.route_only=tk.BooleanVar(value=False)
+        tool.add(ttk.Checkbutton(tool,text="今回の経路",variable=self.route_only,command=self._draw_graph))
+        self.explanations_only=tk.BooleanVar(value=False)
+        tool.add(ttk.Checkbutton(tool,text="説明のつながり",variable=self.explanations_only,command=self._draw_graph))
+        holder=self._panel(graph)
+        holder.pack(fill='x')
+        holder.columnconfigure(0,weight=1)
+        self.graph=tk.Canvas(holder,bg=COLORS['bg'],width=1,height=262,highlightthickness=0)
+        self.graph.grid(row=0,column=0,sticky='nsew')
+        xscroll=ttk.Scrollbar(holder,orient='horizontal',command=self.graph.xview)
+        yscroll=ttk.Scrollbar(holder,orient='vertical',command=self.graph.yview)
+        self.graph.configure(xscrollcommand=xscroll.set,yscrollcommand=yscroll.set)
+        xscroll.grid(row=1,column=0,sticky='ew')
+        yscroll.grid(row=0,column=1,sticky='ns')
+        self.graph.bind('<ButtonPress-2>',lambda event:self.graph.scan_mark(event.x,event.y))
+        self.graph.bind('<B2-Motion>',lambda event:self.graph.scan_dragto(event.x,event.y,gain=1))
+        self.graph_caption=self._body_label(graph,"操作が点に、操作順が矢印になります。",size=9)
+        self.graph_caption.pack(fill='x',pady=(5,0))
+        self.route_caption=self._body_label(graph,"経路を選ぶと、操作を確認できます。",size=9)
+        self.route_caption.pack(fill='x')
+        node=self._section(parent,"操作を選んで編集")
+        tree_holder=self._panel(node)
+        tree_holder.pack(fill='x')
+        self.node_tree=ttk.Treeview(tree_holder,columns=("operation","approval"),show="headings",height=4,selectmode="browse")
+        self.node_tree.heading("operation",text="操作 / 作業の入口")
+        self.node_tree.heading("approval",text="承認")
+        self.node_tree.column("operation",minwidth=80,width=175)
+        self.node_tree.column("approval",width=68,stretch=False,anchor="center")
+        self._tree_in(tree_holder,self.node_tree)
+        self.node_tree.bind("<<TreeviewSelect>>",self._tree_node_selected)
+        self.node_label=self._body_label(node,"操作ノードを選ぶと詳細を表示")
+        self.node_label.pack(fill='x',pady=(5,0))
+        self.approval_check=ttk.Checkbutton(node,text="この操作は必ず承認",variable=self.node_approval,
+                                           command=self._node_approval_changed,state="disabled")
+        self.approval_check.pack(anchor='w')
+        controls=self._actions(node,(("詳細編集",self._edit_node),("矢印をつなぐ",self._connect_nodes),
+             ("文脈で分ける",self._split_node),("画面条件",self._remember_condition),("リハーサル",self._rehearse)))
+        self.node_run_button=controls.add(ttk.Button(controls,text="このノードから実行",command=self._run_selected,state='disabled'))
+
+    def _tree_in(self,parent,tree):
+        scroll=ttk.Scrollbar(parent,orient='vertical',command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side='right',fill='y')
+        tree.pack(fill='x')
+
+    def _build_organize(self,parent):
+        memory=self._section(parent,"記録を整理する")
+        self._body_label(memory,"保存した全履歴から手順と検索索引を公開します。記録とは別の処理です。").pack(fill='x')
+        buttons=self._actions(memory,())
+        self.dream_button=buttons.add(ttk.Button(buttons,text="全履歴から手順を整理",style="Accent.TButton",
+                                   command=lambda:self._command("organize_recording",publish=True)))
+        buttons.add(ttk.Button(buttons,text="記憶マップを開く",command=self._open_atlas))
+        self.organize_brief=self._body_label(memory,"記憶を確認しています",size=9)
+        self.organize_brief.pack(fill='x')
+        self.organize_progress_text=self._body_label(memory,"",size=9)
+        self.organize_progress_text.pack(fill='x',pady=(4,0))
+        self.dream_result=self._text(memory,height=5,width=25,state="disabled")
+        self.dream_result.pack(fill="x",pady=(6,0))
+        self._set_text(self.dream_result,"整理の結果がここに表示されます。")
+        results=self._section(parent,"記憶の確認")
+        self.business_label=self._body_label(results,"業務の記憶候補を整理します。")
+        self.business_label.pack(fill='x')
+        self.business_details=self._text(results,height=5,width=25,state='disabled')
+        self.business_details.pack(fill='x',pady=(4,0))
+        self._actions(results,(("公開版の検証を表示",lambda:self._command('inspect_knowledge')),))
+        rem=self._section(parent,"監視付きの練習")
+        self._actions(rem,(("REM練習を選ぶ",lambda:self._command('list_rem_tasks')),("ここを教える",self._point_rem),
+                           ("REM練習を終了",lambda:self._command('end_rem'))),pady=(0,0))
+        storage=self._section(parent,"容量と一時保管")
+        self._body_label(storage,"生記録は最大3日。保存容量の上限（GB、空欄は未設定）").pack(fill='x')
+        self.storage_budget=tk.StringVar(value=str(self.controller.preferences.get('storage_budget_gb') or ''))
+        ttk.Entry(storage,textvariable=self.storage_budget,width=9).pack(anchor='w',pady=(3,0))
+        self._actions(storage,(("保存容量を設定",lambda:self._command('set_storage_budget',self.storage_budget.get())),
+                               ("重複と保存容量を整理",lambda:self._command('compact_memory')),
+                               ("選択ノードの画像マスク",self._edit_visual_mask)))
+        backup=self._panel(storage)
+        backup.pack(fill='x')
+        self.trash_tree=ttk.Treeview(backup,columns=("label","reason"),show='headings',height=3,selectmode="browse")
+        self.trash_tree.heading("label",text="一時保管された画像")
+        self.trash_tree.heading("reason",text="状態")
+        self.trash_tree.column("label",width=190,minwidth=65)
+        self.trash_tree.column("reason",width=120,minwidth=60)
+        self._tree_in(backup,self.trash_tree)
+        self.restore_button=ttk.Button(storage,text="選択した画像を復元",command=self._restore)
+        self.restore_button.pack(anchor='w',pady=(6,0))
+        self.memory_label=self._body_label(storage,"作業記憶: 空",size=9)
+        self.memory_label.pack(fill='x',pady=(5,0))
+
+    def _build_settings(self,parent):
+        settings=self._section(parent,"記録と実行の設定")
+        items=(("起動時に記録する",self.record_on_start,lambda:self._command('set_record_on_start',self.record_on_start.get())),
+               ("リモート操作を記録",self.remote_input,lambda:self._command('set_remote_input',self.remote_input.get())),
+               ("操作ごとに承認を求める",self.approval_mode,lambda:self._command('set_approval',self.approval_mode.get())),
+               ("音声を聞く",self.microphone,lambda:self._command('set_microphone',self.microphone.get())),
+               ("視線表示",self.show_overlay,self._update_overlay))
+        for label,variable,action in items:
+            ttk.Checkbutton(settings,text=label,variable=variable,command=action).pack(anchor='w',pady=(0,3))
+        self._actions(settings,(("アプリを再開（記録しない）",lambda:self._command('set_enabled',True)),))
+        diagnostics=self._section(parent,"接続・診断")
+        self.readiness_label=self._body_label(diagnostics,"モデルの準備状況",size=9)
+        self.readiness_label.pack(fill='x')
+        self.connection_label=self._body_label(diagnostics,"接続を確認しています…")
+        self.connection_label.pack(fill='x',pady=(6,0))
+        self._actions(diagnostics,(("接続を再確認",lambda:self._command('probe_connections')),))
+        self.count_label=self._body_label(diagnostics,"記憶 0 · 接続 0",size=9)
+        self.count_label.pack(fill='x',pady=(6,0))
+        self.status_label=self._body_label(diagnostics,"接続を確認しています…")
+        self.status_label.pack(fill='x',pady=(5,0))
+        self.recording_label=self._body_label(diagnostics,"",size=9)
+        self.recording_label.pack(fill='x',pady=(5,0))
+        # Full diagnostics no longer compete with the recording controls.
+        self.connection_detail="接続を確認しています…"
 
     def _build_timeline(self, parent: tk.Misc) -> None:
         holder = tk.Frame(parent, bg=COLORS["bg"], padx=16, pady=10)
-        holder.pack(side="bottom", fill="x")
+        holder.pack(fill="x")
         self.timeline_title = self._label(holder, "観察と実行の履歴", size=11, bold=True)
         self.timeline_title.pack(anchor="w", pady=(0, 7))
-        self.timeline_canvas = tk.Canvas(holder, bg=COLORS["bg"], height=118, highlightthickness=0)
+        self.timeline_canvas = tk.Canvas(holder, bg=COLORS["bg"], width=1, height=118, highlightthickness=0)
         self.timeline_canvas.pack(fill="x")
         scrollbar = ttk.Scrollbar(holder, orient="horizontal", command=self.timeline_canvas.xview)
         scrollbar.pack(fill="x", pady=(3, 0))
@@ -792,6 +811,7 @@ class App:
         from .organization import organization_notice
         notice = organization_notice(progress)
         if not notice:
+            self.organize_progress_text.configure(text='')
             self.organization_bar.stop()
             self._organization_animating = False
             self.organization_card.pack_forget()
@@ -800,14 +820,28 @@ class App:
         self.organization_title.configure(text=notice['title'], fg=COLORS[notice['color']])
         self.organization_detail.configure(text=notice['detail'])
         self.organization_elapsed.configure(text=notice['elapsed'])
-        if notice['busy'] and not self._organization_animating:
-            self.organization_bar.pack(fill='x', pady=(7, 0))
-            self.organization_bar.start(18)
-            self._organization_animating = True
-        elif not notice['busy']:
+        for widget in (self.organization_title,self.organization_detail,self.organization_elapsed):
+            if notice['busy']:
+                widget.pack_forget()
+            elif not widget.winfo_manager():
+                widget.pack(fill='x',pady=(2,0))
+        detail=notice['detail'] if notice['busy'] else notice['detail'].splitlines()[0][:180] if notice['detail'] else ''
+        self.organize_progress_text.configure(text=' · '.join(filter(None,(notice['title'],notice['elapsed'],detail))))
+        counter=notice['counter']
+        if notice['busy']:
+            self.organization_bar.pack(fill='x',pady=(5,0))
+            if counter:
+                if self._organization_animating:self.organization_bar.stop()
+                self._organization_animating=False
+                self.organization_bar.configure(mode='determinate',maximum=counter[1],value=counter[0])
+            elif not self._organization_animating:
+                self.organization_bar.configure(mode='indeterminate')
+                self.organization_bar.start(18)
+                self._organization_animating=True
+        else:
             self.organization_bar.stop()
             self.organization_bar.pack_forget()
-            self._organization_animating = False
+            self._organization_animating=False
 
     def _observation_changed(self) -> None:
         enabled = self.observing.get()
@@ -821,11 +855,11 @@ class App:
         self._command("set_observing", enabled, urgent=not enabled)
 
     def _toggle_recording(self):
-        if self._updating:return
-        if self._recording_pending:return
+        if self._updating or self._recording_pending:return
+        recording=self.snapshot.get('recording',False) and self.snapshot.get('observing',False)
+        if not recording and not self._release_atlas(before_recording=True):return
         self._recording_pending=True
         self.recording_button.configure(state='disabled')
-        recording=self.snapshot.get('recording',False) and self.snapshot.get('observing',False)
         self._recording_pending_kind='finish' if recording else 'start'
         self._start_notice_due=not recording
         self._command('save_recording' if recording else 'start_recording')
@@ -874,108 +908,161 @@ class App:
 
     def _render_home(self, snapshot, organization):
         from .home_view import home_state, start_notice
-        approval_enabled=self.selected_evidence is None and snapshot.get('mode')!='off'
+        approval_enabled=self.selected_evidence is None and snapshot.get('mode')!='off' and not self._approval_timer
         state=home_state(snapshot,organization=organization,approval_enabled=approval_enabled,
                          command_pending=getattr(self,'_recording_pending_kind',None) if self._recording_pending else None)
         self._home=state
         if getattr(self,'_start_notice_due',False) and not self._recording_pending:
-            # Once, after 「記録を開始」 has answered (the microphone is started by
-            # then): what is kept (screen, speech, copies) and what waits.
             self._start_notice_due=False
             notify=getattr(self.execution_overlay,'notify',None)
             if notify and state['key']=='recording':notify(start_notice(snapshot))
         self._tell_input_state(state)
-        color=COLORS[state['color']]
-        if self._changed('home_text',[state['title'],state['detail'],state['warning'],state['color']]):
-            self.home_title.configure(text=state['title'],fg=COLORS['text'] if state['color']=='muted' else color)
-            self.home_dot.delete('all')
-            self.home_dot.create_oval(3,3,17,17,fill=color,outline='')
-            self.home_detail.configure(text=state['detail'])
+        keynote=state['key']
+        detail=state['detail']
+        if keynote=='idle':
+            detail='記録を始めると、メインモニターの画面と操作を保存します。'
+        elif keynote=='recording' and not state.get('input_lost'):
+            detail='メインモニターの画面と操作を保存しています。'
+        elif keynote=='organizing':
+            elapsed=self.organization_elapsed.cget('text')
+            phase=(organization or {}).get('detail','').splitlines()[0][:92] if (organization or {}).get('detail') else ''
+            detail=' · '.join(filter(None,(phase,elapsed))) or '保存した作業を整理しています。'
+        elif keynote=='error':
+            detail='「設定」の接続・診断を確認してください。'
+        elif keynote=='approval':
+            label=str((snapshot.get("pending") or {}).get('label') or '')
+            detail=(label+'\n' if label else '')+'対象の画面を確認してから実行してください。'
+        if self._changed('home_text',[state['title'],detail,state['warning'],state['color']]):
+            color=COLORS[state['color']]
+            self.home_title.configure(text=state['title'],fg=COLORS['text'] if keynote in ('idle','off') else color)
+            self.home_detail.configure(text=detail)
+            short={'recording':'入力を確認' if state.get('input_lost') else '記録中','idle':'待機',
+                   'off':'完全オフ','organizing':'整理中','pending':'処理中',
+                   'operating':'実行・練習中','approval':'承認待ち','error':'要確認'}
+            self.header_state.configure(text='●  '+short.get(keynote,'待機'),fg=color)
             if state['warning']:
-                self.home_warning.configure(text=state['warning'])
+                self.home_warning.configure(text='パスワードなどを入力する前に「記録を止める」。キー入力も保存します。')
                 if not self.home_warning.winfo_manager():
-                    self.home_warning.pack(fill='x',pady=(8,0),after=self.home_detail)
+                    self.home_warning.pack(fill='x',pady=(6,0),after=self.secondary_frame)
             else:self.home_warning.pack_forget()
             self.root.title(state['window_title'])
-        primary=state['primary']
+
+        primary=state['primary'] if keynote!='organizing' else None
         if primary:
             self.primary_button.configure(text=primary[0],state='normal' if primary[2] else 'disabled')
             if not self.primary_button.winfo_manager():
-                self.primary_button.pack(side='left',before=self.secondary_frame)
+                self.primary_button.pack(anchor='w',pady=(8,2),before=self.home_detail)
         else:self.primary_button.pack_forget()
-        # Rebuild helper buttons only when they change, never under a pending click.
         if self._changed('home_buttons',state['secondary']):
-            for child in self.secondary_frame.winfo_children():child.destroy()
+            self.secondary_frame.clear()
             for label,action in state['secondary']:
-                ttk.Button(self.secondary_frame,text=label,
-                           command=lambda a=action:self._home_action(a)).pack(side='left',padx=(0,8))
+                control=ttk.Button(self.secondary_frame,text=label,command=lambda a=action:self._home_action(a))
+                self.secondary_frame.add(control)
+            if keynote=='approval':
+                self.secondary_frame.add(ttk.Button(self.secondary_frame,text='対象画面を見る',command=lambda:self._show_page('history')))
 
-    def _load_view_prefs(self):
-        try:values=json.loads(self._view_prefs_path.read_text(encoding='utf-8')) if self._view_prefs_path else {}
-        except (OSError,ValueError):values={}
-        return values if isinstance(values,dict) else {}
-
-    def _save_view_prefs(self):
-        if not self._view_prefs_path:return
-        try:self._view_prefs_path.write_text(json.dumps(self._view_prefs,ensure_ascii=False),encoding='utf-8')
-        except OSError:pass
-
-    def _set_details(self, shown, *, save=True):
-        """Open or fold 「詳しい操作」; folded, the window shrinks to the home card."""
-        if shown:
-            # After the footer in the packing order, so the footer keeps its row and
-            # the details get what is left. Packed right after the home card, the
-            # details took the whole height and pushed 「詳しい操作を閉じる」 out of
-            # the window, even when it was maximized.
-            self.details.pack(fill='both',expand=True,after=self.footer)
-            self.details_button.configure(text='詳しい操作を閉じる ▴')
-            left,top,right,bottom=self._work_area()
-            self.root.minsize(min(1100,right-left),min(740,bottom-top))
-            if not self._details_shown:
-                # The home card sits above the old workspace, so allow a little more height.
-                default=f"1450x{min(1000,max(740,self.root.winfo_screenheight()-80))}"
-                self.root.geometry(self._fit_work_area(self._view_prefs.get('expanded_size') or default))
+        session=snapshot.get('recording_session') or {}
+        voice=snapshot.get('voice') or {}
+        knowledge=snapshot.get('knowledge') or {}
+        self.home_metrics['saved'].configure(text=f"{len(session.get('observation_ids') or []):,} 操作")
+        self.home_metrics['voice'].configure(text='オフ' if not voice.get('listening') else
+            ('録音中' if voice.get('transcribing_now') else '原音のみ録音'))
+        self.home_metrics['published'].configure(text='まだありません' if not knowledge.get('revision_id') else
+            f"{knowledge.get('counts',{}).get('procedures',0):,} 手順")
+        self.organize_brief.configure(text='記録を終了して保存してから整理できます。' if snapshot.get('recording') else
+            '公開済みの版は整理の途中でも閲覧できます。')
+        self.atlas_hint.configure(text='記録・音声・実行を止めてから開いてください。' if not self._atlas_allowed()
+            else '画面・音声・操作の証拠を、このPCだけで閲覧します。')
+        if keynote=='approval':
+            self.alert_text.configure(text='承認待ち · 対象を確認してください',fg=COLORS['yellow'])
+            self.alert.grid(row=2,column=0,sticky='ew')
+        elif keynote=='recording' and state.get('input_lost'):
+            self.alert_text.configure(text='入力が届いていません · 状況を確認',fg=COLORS['red'])
+            self.alert.grid(row=2,column=0,sticky='ew')
+        else:self.alert.grid_remove()
+        self.alert_link.configure(text='次の操作を見る' if keynote=='approval' else '状況を見る',
+                                   command=lambda:self._show_page('request' if self._home.get('key')=='approval' else 'home'))
+        if keynote in ('operating','approval','organizing'):
+            self.footer_stop.configure(text='整理を中断' if keynote=='organizing' else '停止 F12')
+            self.footer_stop.grid(row=0,column=2,padx=3)
+            self.footer_off.grid_remove()
         else:
-            if self._details_shown and self.root.state()=='normal':
-                self._view_prefs['expanded_size']=f'{self.root.winfo_width()}x{self.root.winfo_height()}'
-            if self.root.state()=='zoomed':self.root.state('normal')
-            self.details.pack_forget()
-            self.details_button.configure(text='詳しい操作 ▾')
-            self.root.minsize(640,240)
-            self.root.geometry('')
-        opened=bool(shown) and not self._details_shown
-        self._details_shown=bool(shown)
-        if opened:
-            # Folded, these were not drawn; draw them from the current state
-            # and read a fresh one now rather than at the folded interval.
-            for name in self.HEAVY_VIEWS:self._signatures.pop(name,None)
-            if getattr(self,'snapshot',None):self.root.after_idle(lambda:self.snapshot and self._render(self.snapshot))
-            worker=getattr(self,'snapshot_worker',None)
-            if worker is not None and hasattr(worker,'wake'):worker.wake()
-        if save:
-            self._view_prefs['details']=self._details_shown
-            self._save_view_prefs()
+            self.footer_stop.grid_remove()
+            self.footer_off.grid(row=0,column=2,padx=3)
+            self.footer_off.configure(state='disabled' if keynote=='off' else 'normal')
 
-    @staticmethod
-    def _work_area():
-        """The main screen without the taskbar, less the title bar and borders Tk's WxH leaves out."""
-        from .pet import win32
-        left,top,right,bottom=win32.work_area()
+    def _work_area(self):
+        """Reserve space for the desktop chrome, use native work area on Windows."""
+        if os.name=='nt':
+            from .pet import win32
+            left,top,right,bottom=win32.work_area()
+        else:
+            left,top,right,bottom=0,0,self.root.winfo_screenwidth(),self.root.winfo_screenheight()
         return left,top,right-16,bottom-60
 
-    def _fit_work_area(self, size):
-        """「詳しい操作」's WxH kept on the main screen, moved up/left if it would run off it."""
+    def _fit_work_area(self, size, *, offset=0):
         left,top,right,bottom=self._work_area()
-        try:width,height=(int(v) for v in str(size).split('+')[0].split('x'))
-        except ValueError:width,height=1450,740
-        width,height=max(640,min(width,right-left)),max(240,min(height,bottom-top))
-        x,y=self.root.winfo_x(),self.root.winfo_y()
-        if not (left<=x<right and top<=y<bottom):
-            return f'{width}x{height}'   # on another monitor: leave it where it is
-        return f'{width}x{height}+{max(left,min(x,right-width))}+{max(top,min(y,bottom-height))}'
+        try:width,height=(int(value) for value in str(size).split('+')[0].split('x'))
+        except ValueError:width,height=940,668
+        width,height=max(150,min(width,right-left)),max(170,min(height,bottom-top))
+        x=max(left,min(self.root.winfo_x()+offset,right-width))
+        y=max(top,min(self.root.winfo_y()+offset,bottom-height))
+        return f'{width}x{height}{x:+d}{y:+d}'
 
-    def _toggle_details(self):
-        self._set_details(not self._details_shown)
+    def _atlas_allowed(self):
+        c=self.controller
+        return not (self.closed or self._recording_pending or getattr(c,'recording',False)
+                    or getattr(c,'microphone',False) or getattr(c,'running',False) or getattr(c,'rem_active',False)
+                    or getattr(c,'pending',None) or getattr(c,'mode','') in ('suspended','awaiting_approval')
+                    or self._request_timer or self._approval_timer)
+
+    def _open_atlas(self):
+        if not self._atlas_allowed():
+            self.notice.configure(text='記録・音声・実行を止めてから記憶マップを開いてください。',fg=COLORS['yellow'])
+            return
+        from .atlas_server import AtlasSession
+        viewer=getattr(self,'_atlas_session',None)
+        if viewer is None or viewer.closed.is_set():
+            try:
+                viewer=self._atlas_session=AtlasSession(self.controller.data_dir,allowed=self._atlas_allowed)
+            except OSError:
+                self.notice.configure(text='このPCで閲覧用の接続を開始できませんでした。',fg=COLORS['red'])
+                return
+        def browser():
+            try:success=viewer.open()
+            except Exception:success=False
+            if not success:
+                # Poll a result through the existing Tk event loop instead of
+                # calling any Tk methods on the web browser launcher thread.
+                self.commands.results.put(('atlas_browser',viewer.url,None))
+        threading.Thread(target=browser,name='r10-atlas-browser',daemon=True).start()
+        self.notice.configure(text='このPCのブラウザーで記憶マップを開きます。',fg=COLORS['accent'])
+
+    def _atlas_browser_link(self,url):
+        if not self._atlas_allowed():
+            return
+        window=tk.Toplevel(self.root)
+        window.title('ブラウザーで記憶マップを開く')
+        window.geometry(self._fit_work_area('680x170',offset=30))
+        outer=self._panel(window,padx=12,pady=12)
+        outer.pack(fill='both',expand=True)
+        self._body_label(outer,'下のURLをこのPCのブラウザーに貼り付けてください。').pack(fill='x')
+        value=tk.StringVar(master=window,value=url)
+        entry=ttk.Entry(outer,textvariable=value,state='readonly')
+        entry.pack(fill='x',pady=8)
+        entry.focus_set();entry.selection_range(0,'end')
+        ttk.Button(outer,text='閉じる',command=window.destroy).pack(side='right')
+
+    def _release_atlas(self, *, before_recording=False):
+        viewer=getattr(self,'_atlas_session',None)
+        if viewer is None or viewer.closed.is_set():
+            return True
+        if before_recording and not messagebox.askokcancel('ブラウザーを閉じてから記録',
+                '古い記憶を画面ごと記録しないよう、記憶マップのタブを閉じてください。\n'
+                'タブを閉じたあとでOKを押すと、記録を始めます。',default='cancel',parent=self.root):
+            return False
+        viewer.close()
+        return True
 
     def _hide_window(self):
         """× minimizes; てるてる says R10 is still running and how to come back or quit."""
@@ -1019,7 +1106,7 @@ class App:
 
     def _rem_tasks(self,tasks):
         window=tk.Toplevel(self.root);window.title('監視付きREM練習')
-        window.geometry('760x420')
+        window.geometry(self._fit_work_area('760x420',offset=32))
         tk.Label(window,text='練習する既存の手順を選び、操作を見守ってください。新規ノードは記録しません。',wraplength=700).pack(pady=10)
         listing=tk.Listbox(window,font=(FONT,10));listing.pack(fill='both',expand=True,padx=12)
         choices=[t for t in tasks if t['entries']]
@@ -1138,7 +1225,8 @@ class App:
     def _request(self, start_node_id: str | None = None) -> None:
         goal = self.goal_input.get("1.0", "end-1c").strip()
         if not goal:
-            self.notice.configure(text="してほしいことを左の入力欄に書いてください。", fg=COLORS["yellow"])
+            self.notice.configure(text="依頼したい作業を入力してください。", fg=COLORS["yellow"])
+            self._show_page('request')
             self.goal_input.focus_set()
             return
         self.selected_evidence = None
@@ -1151,6 +1239,7 @@ class App:
             self.notice.configure(text=message,fg=COLORS['yellow'])
             self.execution_overlay.rejected(message)
             return
+        self._release_atlas()
         target=None
         if getattr(self.controller,'native',False):
             from .native import desktop_target
@@ -1195,7 +1284,7 @@ class App:
         window = tk.Toplevel(self.root)
         window.title(APP_NAME + " · " + title)
         window.configure(bg=COLORS["panel"], padx=18, pady=14)
-        window.geometry(f"760x610+{self.root.winfo_rootx()+40}+{self.root.winfo_rooty()+40}")
+        window.geometry(self._fit_work_area('760x610',offset=32))
         window.transient(self.root)
         self._label(window, title, size=13, bold=True).pack(anchor="w")
         self._label(window, explanation, muted=True, justify="left", wraplength=715).pack(fill="x", pady=(8, 12))
@@ -1262,7 +1351,7 @@ class App:
         if not node: return
         window=tk.Toplevel(self.root); window.title(f'{APP_NAME} · 画面条件を覚える')
         window.configure(bg=COLORS['panel'],padx=16,pady=16)
-        window.geometry(f'660x660+{self.root.winfo_rootx()+50}+{self.root.winfo_rooty()+50}')
+        window.geometry(self._fit_work_area('660x660',offset=32))
         window.transient(self.root)
         roles={'入力先のフォーカス':'focus','IMEの入力モード':'ime','スクロール位置':'viewport',
                '操作を始められる画面':'ready','目的達成の目印':'completion'}
@@ -1323,7 +1412,7 @@ class App:
         window = tk.Toplevel(self.root)
         window.title(f"{APP_NAME} · 有向エッジをつなぐ")
         window.configure(bg=COLORS["panel"], padx=18, pady=16)
-        window.geometry(f"610x490+{self.root.winfo_rootx()+50}+{self.root.winfo_rooty()+50}")
+        window.geometry(self._fit_work_area('610x490',offset=32))
         window.transient(self.root)
         self._label(window, "出発: " + item_label(node), size=12, bold=True).pack(anchor="w")
         self._label(window, "到着するノード", muted=True).pack(anchor="w", pady=(13, 5))
@@ -1407,7 +1496,7 @@ class App:
         window=tk.Toplevel(self.root)
         window.title(f'{APP_NAME} · 発話の確認')
         window.configure(bg=COLORS['panel'],padx=16,pady=16)
-        window.geometry(f'660x350+{self.root.winfo_rootx()+50}+{self.root.winfo_rooty()+50}')
+        window.geometry(self._fit_work_area('660x350',offset=32))
         window.transient(self.root)
         choices={f"{display_time(item['created_at'])} · {item['text'][:65]} [{item['id'][:8]}]":item for item in utterances}
         selected=ttk.Combobox(window,values=list(choices),state='readonly')
@@ -1468,24 +1557,15 @@ class App:
     def _schedule_own_region(self, event: tk.Event) -> None:
         if event.widget != self.root or self.closed:
             return
-        compact=self.root.winfo_height()<900
-        if getattr(self,'_compact',None)!=compact:
-            self._compact=compact
-            self.timeline_canvas.configure(height=40 if compact else 118)
-            self._recording_summary()
-        # Home card labels keep a fixed width: the folded window takes its
-        # natural size, so tying their wrap to the window would feed back.
-        if self._details_shown:
-            self.recording_label.configure(wraplength=max(500,self.root.winfo_width()-80))
+        height=self.root.winfo_height()
+        self.preview.configure(height=max(195,min(418,height-260)))
+        self.graph.configure(height=max(188,min(372,height-285)))
         if self._own_region_timer:
             self.root.after_cancel(self._own_region_timer)
         self._own_region_timer = self.root.after(150, self._send_own_region)
 
     def _recording_summary(self):
-        text=getattr(self,'_recording_text','')
-        if getattr(self,'_compact',False) and len(text.splitlines())>2:
-            text='\n'.join(text.splitlines()[:2])+' · 詳細は「記憶の整理」へ'
-        self.recording_label.configure(text=text)
+        self.recording_label.configure(text=getattr(self,'_recording_text',''))
 
     def _send_own_region(self) -> None:
         self._own_region_timer = None
@@ -1541,12 +1621,15 @@ class App:
                 notice = organization_notice(self.controller.organization)
                 if notice:
                     self.notice.configure(text=notice['title'], fg=COLORS[notice['color']])
+            elif method=='atlas_browser':
+                self._atlas_browser_link(result)
             elif method=='inspect_knowledge':
                 from .knowledge_view import KnowledgeWindow
                 window=getattr(self,'knowledge_window',None)
                 if window is None or not window.window.winfo_exists():
                     self.knowledge_window=KnowledgeWindow(self.root,
-                        lambda revision:self._command('inspect_knowledge',revision),self._show_evidence)
+                        lambda revision:self._command('inspect_knowledge',revision),self._show_evidence,
+                        geometry=self._fit_work_area('820x620',offset=24))
                 self.knowledge_window.show(result)
             elif method=='list_rem_tasks':self._rem_tasks(result)
             elif method=='correct_rem_point' and result.get('state')=='ambiguous':
@@ -1578,10 +1661,9 @@ class App:
             # live preview image is not made at all.
             try:visible=self.root.state()!='iconic' and bool(self.root.winfo_viewable())
             except Exception:visible=True
-            details=getattr(self,'_details_shown',False)
-            self.snapshot_worker.interval=(2. if details else 5.) if visible else 10.
+            self.snapshot_worker.interval=(2. if getattr(self,'_active_page','home')!='home' else 5.) if visible else 10.
             if hasattr(self.controller,'preview_wanted'):
-                self.controller.preview_wanted=bool(visible and details and self._preview_tab_shown())
+                self.controller.preview_wanted=bool(visible and self._preview_tab_shown())
             result=self.snapshot_worker.take()
             if result:
                 snapshot,error=result
@@ -1628,18 +1710,12 @@ class App:
         return changed
 
     def _preview_tab_shown(self) -> bool:
-        try:return self.tabs.index("current") == 0
-        except Exception:return False
-
-    # Drawn only while 「詳しい操作」 is open, from a newly read full state.
-    HEAVY_VIEWS = ("messages", "graph", "timeline", "trash", "preview")
+        return getattr(self,'_active_page','home')=='history'
 
     def _render(self, snapshot: dict[str, Any]) -> None:
-        """A newly read state is drawn in full (``_render_full``). The
-        once-a-second live refresh only updates the card, texts and buttons;
-        graphs, the history strip and other drawings wait for a new full
-        state, and are not drawn while 「詳しい操作」 is folded."""
-        heavy = getattr(self, "_render_full", True) and self._details_shown
+        """Render live status everywhere and expensive content only on its page."""
+        heavy = getattr(self, "_render_full", True) and snapshot.get('scope')!='home'
+        route = self._active_page
         self._updating = True
         try:
             mode = snapshot.get("mode", "off")
@@ -1660,15 +1736,15 @@ class App:
                 self.root.deiconify();self.notice.configure(text='実行表示を開けないため停止しました: '+str(exc),fg=COLORS['red'])
             regions=self.execution_overlay.regions
             if self._changed('execution_regions',regions):self.controller.set_execution_regions(regions)
-            mode_text, mode_color = MODE_LABELS.get(mode, (str(mode), "muted"))
-            self.mode_badge.configure(text="●  " + mode_text, fg=COLORS[mode_color])
+            self.readiness_badge.configure(text=readiness.get('title','モデルを準備しています'),
+                                           fg=self.readiness_label.cget('fg'))
             self.status_label.configure(text=str(snapshot.get("status", "")), fg=COLORS["muted"])
             from .execution_notice import execution_notice
             outcome=execution_notice(snapshot.get('execution'))
             if outcome:
                 self.execution_label.configure(text=outcome['text'],fg=COLORS[outcome['color']])
                 if not self.execution_label.winfo_manager():
-                    self.execution_label.pack(fill='x',padx=16,pady=(0,6),before=self.organization_holder)
+                    self.execution_label.pack(fill='x',pady=(5,0))
             else:self.execution_label.pack_forget()
             self.observing.set(bool(snapshot.get("observing", mode != "off")))
             self.remote_input.set(bool(snapshot.get('record_remote_input',False)))
@@ -1709,10 +1785,12 @@ class App:
                 elif not health.get('accepted_inputs',0):text+='（入力が除外されています。設定・対象画面を確認）'
             teaching=teaching_notice(snapshot.get('memory_teaching'))
             if teaching:text=teaching+'\n'+text
-            self._recording_text=text+'\n'+recording_detail(session)
-            self._recording_summary()
-            if session.get('state') not in ('recording','waiting','organizing'):
-                self._set_text(self.dream_result,text+'\n'+recording_detail(session))
+            if route in ('settings','organize'):
+                self._recording_text=text+'\n'+recording_detail(session)
+                if self._changed('record_diagnostics',self._recording_text):
+                    self._recording_summary()
+                    if session.get('state') not in ('recording','waiting','organizing'):
+                        self._set_text(self.dream_result,self._recording_text)
             self.microphone.set(bool(snapshot.get("microphone", False)))
             if "approval_mode" in snapshot or "require_approval" in snapshot:
                 self.approval_mode.set(bool(snapshot.get("approval_mode", snapshot.get("require_approval"))))
@@ -1730,16 +1808,18 @@ class App:
             if supported:
                 meanings=list(dict.fromkeys(item['text'] for item in supported))
                 self.demonstration_label.configure(text='後からの説明を過去の操作に関連付け: '+str(len(meanings))+'件\n'+meanings[-1][:150])
-            self.run_button.configure(state="normal" if self.observing.get() else "disabled")
+            self.run_button.configure(state="normal" if self.observing.get() and not busy and
+                                      (organization or {}).get('state')!='running' else "disabled")
             memory_state = "normal" if self.observing.get() and mode not in {"running", "awaiting_approval"} else "disabled"
-            self.dream_button.configure(state='disabled' if busy else memory_state)
+            self.dream_button.configure(state='disabled' if busy or recording or
+                                        (organization or {}).get('state')=='running' else memory_state)
             self.restore_button.configure(state=memory_state)
             session = snapshot.get("session") or {}
             goal = session.get("goal") or "現在の目的はありません"
             constraints = session.get("constraints") or []
             self.goal_label.configure(text="目的: " + str(goal) + ("\n条件: " + " / ".join(map(str, constraints)) if constraints else ""))
             messages = session.get("messages") or snapshot.get("messages") or []
-            if heavy and self._changed("messages", messages):
+            if heavy and route=='request' and self._changed("messages", messages):
                 lines = []
                 for message in messages[-80:]:
                     if isinstance(message, dict):
@@ -1760,7 +1840,6 @@ class App:
                     self._announced_approval = approval_key
                     self.selected_candidate = None
                     self.selected_evidence = None
-                    self.tabs.select(0)
             else:
                 self._announced_approval = None
                 self.pending_label.configure(text=outcome['text'] if outcome else
@@ -1770,18 +1849,18 @@ class App:
             self.approve_button.configure(state=approval_state)
             self.reject_button.configure(state=approval_state)
             self._history_controls()
-            if self._changed("candidates", [snapshot.get("candidates") or [], (pending or {}).get("node_id")]):
+            if route=='request' and self._changed("candidates", [snapshot.get("candidates") or [], (pending or {}).get("node_id")]):
                 candidate_ids = {str(c.get("node_id")) for c in snapshot.get("candidates", [])}
                 if self.selected_candidate not in candidate_ids:
                     self.selected_candidate = None
                 self._draw_candidates()
-            if heavy and self._changed("graph", [nodes, edges, snapshot.get("route"),snapshot.get('retrospective_links'),snapshot.get('route_learning')]):
+            if heavy and route=='graph' and self._changed("graph", [nodes, edges, snapshot.get("route"),snapshot.get('retrospective_links'),snapshot.get('route_learning')]):
                 self._draw_graph()
                 self._update_node_tree(nodes)
-            if heavy and self._changed("timeline", snapshot.get("timeline") or []):
+            if heavy and route=='history' and self._changed("timeline", snapshot.get("timeline") or []):
                 self._draw_timeline(snapshot.get("timeline") or [])
             path = (pending or {}).get("image_path") or snapshot.get("latest_frame_path")
-            if self._details_shown:
+            if route=='history':
                 try:
                     frame_stamp = Path(path).stat().st_mtime_ns if path else None
                 except OSError:
@@ -1790,9 +1869,9 @@ class App:
                 if self._changed("preview", preview_state):
                     self._draw_preview()
             self._update_selected_node()
-            self._render_connections()
+            if route=='settings':self._render_connections()
             trash = snapshot.get("trash") or snapshot.get("archived_observations") or []
-            if heavy and self._changed("trash", trash):
+            if heavy and route=='organize' and self._changed("trash", trash):
                 selection = self.trash_tree.selection()
                 self.trash_tree.delete(*self.trash_tree.get_children())
                 for entry in trash:
@@ -1804,7 +1883,7 @@ class App:
             memory = snapshot.get("memory") or {}
             self.memory_label.configure(text="作業記憶: " + (json.dumps(memory, ensure_ascii=False, default=str)[:320] if memory else "空"))
             business=snapshot.get('business') or {}
-            if self._changed('business',business):
+            if route=='organize' and self._changed('business',business):
                 tasks=business.get('tasks',[]);runs=business.get('runs',[])
                 self.business_label.configure(text=f'業務の記憶候補: {len(tasks)}件 · 手順の登録や実演の開始・終了指定は不要です。')
                 lines=[]
@@ -1843,18 +1922,7 @@ class App:
             if connection.get("detail"):
                 lines.append("  " + str(connection["detail"])[:160])
         self.connection_detail = "\n".join(lines) or "未確認"
-        summary = " · ".join(line for line in lines if not line.startswith("  "))
-        self.count_label.configure(text=self.count_label.cget("text").split("\n")[0] + "\n" + summary[:90])
-
-    def _connection_details(self) -> None:
-        window = tk.Toplevel(self.root)
-        window.title(f"{APP_NAME} · 接続状態")
-        window.configure(bg=COLORS["panel"], padx=20, pady=18)
-        window.geometry(f"580x300+{self.root.winfo_rootx()+40}+{self.root.winfo_rooty()+80}")
-        window.transient(self.root)
-        self._label(window, self.connection_detail, anchor="nw", justify="left", wraplength=530).pack(fill="both", expand=True)
-        ttk.Button(window, text="再確認する", command=lambda: (self._command("probe_connections"), window.destroy())).pack(side="left")
-        ttk.Button(window, text="閉じる", command=window.destroy).pack(side="right")
+        self.connection_label.configure(text=self.connection_detail)
 
     def _draw_candidates(self) -> None:
         canvas = self.candidate_canvas
@@ -2088,10 +2156,7 @@ class App:
         self.selected_evidence = event_id
         self.selected_candidate = None
         self._evidence = event
-        if not self._details_shown:
-            # The saved image is shown in 「詳しい操作」; open it for this request.
-            self._set_details(True, save=False)
-        self.tabs.select(0)
+        self._show_page('history')
         if event.get("node_id"):
             self._select_node(str(event["node_id"]))
         self._draw_preview()
@@ -2192,31 +2257,12 @@ class App:
         widget.configure(state="disabled")
 
     def _help(self) -> None:
-        messagebox.showinfo(f"{APP_NAME} の使い方", "■ 普段の使い方（記録 → 保存 → 整理）\n"
-                            "1.「記録を開始」を押し、普段どおり仕事をします。\n"
-                            "2. パスワードや見せたくない情報を入力する前は「記録を止める（パスワード入力前）」。\n"
-                            "   キー入力もそのまま記録されます。入力が終わったら「記録を開始」。\n"
-                            "3. 一段落したら「記録を終了して保存」。詳しい手順を作るときは「記憶の整理」→「全履歴から手順を整理」。\n"
-                            "4. 終わるときは「アプリを終了」。× は画面をしまうだけで、アプリは動いたままです。\n"
-                            "   戻すときはタスクバーのアプリ、またはてるてるを右クリック →「記録画面」。\n"
-                            "てるてるの右クリックでも、記録の開始・終了・停止ができます。\n"
-                            "\n"
-                            "■ 詳しい操作（「詳しい操作 ▾」で開きます）\n"
-                            "1. 観察をオンにして普段の作業をします。\n"
-                            "2. 作業の名前は左下で任意につけられます。名前なしでも記憶します。\n"
-                            "3. してほしいことを入力し「依頼して開始」を押します。\n"
-                            "4. 最初はすべての操作を確認し、承認して進めます。\n"
-                            "5. OK・違う・惜しい・ここ大事で、経験を伝えます。\n\n"
-                            "グラフのノードを選ぶと、承認フラグを編集できます。\n"
-                            "途中から実行するときは「このノードから実行」を使います。\n"
-                            "グラフ下の「詳細編集」「矢印をつなぐ」で引数や接続を編集します。\n"
-                            "実行ごとに変える値は、開始ボタン横の「変数」から渡せます。\n"
-                            "「記憶の整理」では画像を一時保管し、必要なら復元できます。\n\n"
-                            "音声は「音声を聞く」で切り替えます。\n"
-                            "記録対象はメインモニターです。動画保存は行いません。\n\n"
-                            "依頼実行中の緊急停止: F12 / 実行中に表示される停止パネル\n"
-                            "記録終了:「記録を終了して保存」\n完全オフ:「詳しい操作」の「完全オフ」を押す\n"
-                            "オフ中は、画面・音声・入力の観察、操作、学習を停止します。", parent=self.root)
+        messagebox.showinfo(f"{APP_NAME} の使い方",
+            '状況: 記録を開始し、作業後に「記録を終了して保存」。パスワード入力前は「記録を止める」。\n\n'
+            '整理: 保存済みの全履歴から手順と索引を作ります。記憶マップはこのPCだけの読み取り専用です。\n\n'
+            '依頼: 対象画面を開いて目的を入力し、操作前に画面を確認して承認します。\n'
+            '履歴: 画面と操作の元の記録。手順: グラフと条件の編集。設定: マイクや接続確認。\n\n'
+            '停止: F12。いつでも「完全オフ」で記録や操作を止められます。×は最小化。終了は下のボタンから。',parent=self.root)
 
     def run(self) -> None:
         self.root.mainloop()
@@ -2225,6 +2271,7 @@ class App:
         if self.closed:
             return
         self.closed = True
+        self._release_atlas()
         self.controller.presentation.attached=False
         self._cancel_approval_timer()
         self._cancel_request_timer()

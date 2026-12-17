@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+ <meta charset="utf-8">
+ <meta name="viewport" content="width=device-width,initial-scale=1">
+ <title>記憶マップ · Desktop Task Memory</title>
+ <link rel="stylesheet" href="style.css">
+ <script type="module" src="atlas.js"></script>
+</head>
+<body>
+<header class="topbar">
+ <div class="brand"><span class="brand-mark" aria-hidden="true">⌖</span>
+   <div><span class="eyebrow">DESKTOP TASK MEMORY</span><h1>記憶マップ</h1></div>
+ </div>
+ <div class="top-actions"><span class="local"><i></i>このPCだけ</span>
+  <button class="ghost" id="refresh" title="現在の公開版を読み込む">再読込</button>
+  <button class="ghost" id="close">閲覧を終了</button>
+ </div>
+</header>
+<main id="atlas" aria-busy="true">
+ <div id="message" role="status" class="notice">公開した記憶を確認しています…</div>
+ <div id="main-workspace" class="workspace" hidden>
+  <section class="explorer" aria-label="記憶を探す">
+   <header class="explorer-head">
+    <div><span class="eyebrow">KNOWLEDGE EXPLORER</span><h2>作業を、意味でたどる</h2></div>
+    <div id="edition" class="edition"></div>
+   </header>
+   <div class="tools">
+    <div class="segmented" aria-label="表示形式">
+     <button id="space-view" aria-pressed="true">◈ スペース</button>
+     <button id="card-view" aria-pressed="false">▤ カード</button>
+    </div>
+    <div class="filters">
+     <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="作業・対象・画面の言葉" aria-label="記憶を検索"></label>
+     <select id="kind" aria-label="記憶の種類"><option value="procedure">手順</option><option value="all">すべて</option><option value="operation">操作</option><option value="concept">技能・仕事・仮説</option></select>
+     <select id="date" aria-label="記録日時"><option value="all">全期間</option><option value="7">直近7日</option><option value="30">直近30日</option><option value="undated">日時なし</option></select>
+    </div>
+   </div>
+   <details class="lens" id="lens">
+    <summary><span>軸の組み合わせ</span><span id="lens-summary" class="muted"></span></summary>
+    <div class="lens-body">
+     <div class="lens-tools">
+      <label>見方 <select id="preset"></select></label>
+      <button id="focus-lens">選んだ記憶を基準に</button>
+      <button id="swap-lens">XとYを交換</button>
+      <label class="check"><input id="depth" type="checkbox" checked> 高さを表示</label>
+     </div>
+     <div class="axes" id="axis-picker"></div>
+     <p class="muted explanation">両側に基準がある軸は、右側と左側のカードへのコサイン類似度の差を使います。片側だけなら、そのカードへの類似度です。基準を変えても元の索引は変わりません。</p>
+    </div>
+   </details>
+   <div id="space-panel" class="space-panel">
+    <div class="space-wrap">
+     <canvas id="space" tabindex="0" aria-label="記憶の2.5Dスペース。ドラッグで移動、Ctrl＋ホイールで拡大。キーボードで探す場合はカード表示に切り替えられます。"></canvas>
+     <div class="space-header">
+      <div class="map-type"><i></i><span id="map-type-label">意味のスペース</span></div>
+      <div class="map-buttons" aria-label="地図の操作">
+       <button id="zoom-out" title="縮小" aria-label="縮小">−</button><button id="zoom-in" title="拡大" aria-label="拡大">＋</button><button id="fit" title="全体に戻す" aria-label="全体に戻す">⌗</button>
+      </div>
+     </div>
+     <div id="map-empty" class="map-empty" hidden></div>
+     <div class="space-footer"><span>ドラッグで移動 · Ctrl＋ホイールで拡大</span><span>地図の近さ ≠ 全次元での類似度</span></div>
+    </div>
+    <div id="map-legend" class="map-legend"></div>
+   </div>
+   <div id="card-panel" class="card-panel" hidden>
+    <div class="card-sort"><label>並び順 <select id="sort">
+     <option value="recent">新しい順</option><option value="name">カード名</option><option value="x">X軸に沿う</option><option value="y">Y軸に沿う</option><option value="z">高さに沿う</option>
+    </select></label><span class="muted">各カードの位置を比較できます。</span></div>
+    <div id="cards" class="cards"></div>
+    <button id="more" class="ghost">さらに表示</button>
+   </div>
+   <footer class="results"><strong id="count"></strong><span id="coverage"></span><button id="missing-only" class="ghost" aria-pressed="false">地図に出ない記憶</button></footer>
+  </section>
+  <aside class="inspector" aria-label="選んだ記憶">
+   <div class="inspect-heading"><span class="eyebrow">EVIDENCE INSPECTOR</span><span class="history-chip">過去の記録</span>
+    <button class="ghost small" id="back-to-explorer">探す画面へ戻る ↑</button></div>
+   <div id="selection" class="selection" aria-live="polite"></div>
+   <div id="detail" class="detail"></div>
+   <details id="neighborhood" class="neighborhood"><summary>近い記憶を比べる</summary>
+    <div id="global-neighbors"></div><div id="map-neighbors"></div>
+   </details>
+  </aside>
+ </div>
+</main>
+<dialog id="anchor-dialog" aria-labelledby="anchor-title">
+ <div class="dialog-top"><h2 id="anchor-title">基準にする記憶を選ぶ</h2><button id="anchor-close" class="ghost" aria-label="閉じる">×</button></div>
+ <label class="search"><span aria-hidden="true">⌕</span><input id="anchor-search" type="search" aria-label="基準にするカードを検索" placeholder="索引のある手順・操作を検索"></label>
+ <div id="anchor-results" class="anchor-results"></div>
+ <button id="anchor-clear">この端の基準を外す</button>
+</dialog>
+</body>
+</html>

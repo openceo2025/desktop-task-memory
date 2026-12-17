@@ -728,7 +728,7 @@ def publish_verification_copy(knowledge, source, scheduled_hour=3, *, embedder=N
                               extract_tasks=None, scheduled=False, start_embedding=False,
                               learn_explanations=True, voice_selector=None, voice_device=None, voice_offload=None,
                               allow_cpu_speech=False,
-                              readers=None, seconds=None):
+                              readers=None, seconds=None, on_progress=None):
     """MCP-visible nightly generation for a verification copy.
 
     ``readers``: how many screens to read at once (see ``screen_readers``).
@@ -1040,7 +1040,7 @@ def publish_verification_copy(knowledge, source, scheduled_hour=3, *, embedder=N
         return NightlyCoordinator(knowledge,wall=wall).run(
             versions=versions,capture=capture,build=build,verify=verify,
             scheduled_hour=scheduled_hour,scheduled=scheduled,cancel=cancel,publish=True,capacity_profile=capacity_profile,
-            seconds=seconds)
+            seconds=seconds,on_progress=on_progress)
     finally:
         if server is not None:
             server.close()

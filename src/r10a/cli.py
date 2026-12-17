@@ -60,6 +60,8 @@ def main():
     parser.add_argument('--doctor',action='store_true',help='環境・ローカル接続を読み取り診断')
     parser.add_argument('--replay-check',action='store_true',help='実操作なしの統合検証')
     parser.add_argument('--output',type=Path)
+    parser.add_argument('--knowledge-viewer', action='store_true', help='公開した記憶を読み取り専用のローカル閲覧画面で開く')
+    parser.add_argument('--no-browser', action='store_true', help='記憶マップを自動で開かず、URLだけ端末に表示する')
     parser.add_argument('--demo',action='store_true',help='実画面を記録しない独立デモUI')
     parser.add_argument('--no-model-start',action='store_true',help='モデルサーバーを自動起動しない')
     parser.add_argument('--off',action='store_true',help='観察をOFFにした状態で起動')
@@ -83,6 +85,15 @@ def main():
             parser.error('夜間整理の検証には memory.sqlite3 を含む検証用コピーを --data で指定してください。')
     if args.data is None:
         args.data=ROOT/'data'
+    if args.knowledge_viewer:
+        if any((args.demo, args.doctor, args.replay_check, args.nightly_now, args.nightly_preview,
+                args.nightly_preview_once, args.nightly_publish, args.nightly_publish_once, args.off)):
+            parser.error('--knowledge-viewer は記録・整理・診断モードと同時には使えません。')
+        from .atlas_server import run_atlas
+        run_atlas(args.data, open_browser=not args.no_browser)
+        return
+    if args.no_browser:
+        parser.error('--no-browser は --knowledge-viewer と一緒に指定してください。')
     if args.nightly_now:
         from .nightly_run import run_nightly_now
         raise SystemExit(run_nightly_now(args.data))

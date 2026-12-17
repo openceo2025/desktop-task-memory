@@ -1,7 +1,6 @@
 """Main window home card: one state and the next button, without desktop input or models."""
 from types import SimpleNamespace
 
-from test_recording_session import controller
 from r10a.home_view import INPUT_BACK_NOTICE, INPUT_LOST, INPUT_LOST_NOTICE, SECRET_WARNING, home_state, recording_line
 from r10a.pet.view import PetView
 from r10a.pet_adapter import PetAdapter
@@ -171,45 +170,6 @@ def test_pet_shows_recording_mark_and_notice_but_not_while_hidden_for_input():
     assert adapter.notify('隠れている間は出さない') is False and len(adapter.view.said) == count
     plain = PetAdapter(object(), lambda: None, lambda: None, lambda: None, view_factory=FakeView)
     assert 'recording_menu' not in plain.view.callbacks
-
-
-def test_main_window_folds_details_and_remembers_the_choice(controller, monkeypatch):
-    import tkinter as tk
-    import r10a.pet_adapter as pets
-    from r10a.ui import App
-    c = controller
-    monkeypatch.setattr(pets, 'PetAdapter', lambda *a, **k: SimpleNamespace(
-        regions=[], update=lambda snapshot: None, close=lambda: None, notify=lambda *a, **k: True))
-    root = tk.Tk(); root.withdraw()
-    app = App(c, root=root)
-    try:
-        assert not app._details_shown and not app.details.winfo_manager()
-        app.snapshot = c.snapshot(); app._render(app.snapshot)
-        assert app.home_title.cget('text') in ('記録中', '記録していません')
-        assert root.title() == 'Desktop Task Memory · ' + app.home_title.cget('text')
-        app._toggle_details()
-        assert app._details_shown and app.details.winfo_manager() == 'pack'
-        # The bottom row (「詳しい操作を閉じる」「アプリを終了」) gets its space before the details.
-        slaves = root.pack_slaves()
-        assert slaves.index(app.footer) < slaves.index(app.details)
-        import r10a.pet.win32 as win32
-        monkeypatch.setattr(win32, 'work_area', lambda: (0, 0, 1366, 728))   # 1366x768 less the taskbar
-        assert app._fit_work_area('1450x1000') == '1350x668+0+0'
-        assert app._fit_work_area('broken') == '1350x668+0+0'
-        assert '"details": true' in (c.data_dir / 'ui-view.json').read_text(encoding='utf-8')
-        app._toggle_details()
-        assert not app.details.winfo_manager()
-        assert app._load_view_prefs()['details'] is False
-        (c.data_dir / 'ui-view.json').write_text('{"details": true}', encoding='utf-8')
-        assert app._load_view_prefs() == {'details': True}
-        (c.data_dir / 'ui-view.json').write_text('not json', encoding='utf-8')
-        assert app._load_view_prefs() == {}
-    finally:
-        app.close()
-        # Tk variables must be finalized here, on the main thread: collected later
-        # on a worker thread, each one waits about a second for the Tk main loop.
-        del app, root
-        __import__('gc').collect()
 
 
 def test_a_recording_without_input_is_said_on_the_home_card():

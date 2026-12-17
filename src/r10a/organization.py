@@ -22,7 +22,16 @@ def organization_notice(progress, now=None):
     saving=busy and progress.get('stage')=='saving'
     successful=state in ('complete','saved','prepared')
     return {'title': '記録を保存しています' if saving else titles.get(state, '記憶の整理を確認してください'),
-            'detail': progress.get('detail', ''), 'busy': busy,
+            'detail': progress.get('detail', ''), 'busy': busy, 'counter':progress.get('counter') if busy else None,
             'elapsed': f'経過 {seconds // 60}分{seconds % 60:02d}秒',
             'color': 'blue' if busy else 'accent' if successful else 'red' if state == 'failed' else 'yellow',
             'mood': 'think' if busy else 'happy' if successful else 'oops'}
+
+
+def checkpoint_line(receipt):
+    """A stage count is not a percentage of the entire organization."""
+    from .nightly_run import stage
+    phase, done, total, unit, _ = stage(receipt)
+    amount = (done, total) if all(type(x) is int for x in (done,total)) and 0<=done<=total and total>0 else None
+    return {'detail': f"工程: {phase}" + (f" · {done:,}/{total:,}{unit}" if amount else ''),
+            'counter': amount}

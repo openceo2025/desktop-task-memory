@@ -1018,7 +1018,7 @@ class Controller:
         """Compatibility entry for clients explicitly requesting save and full organization."""
         return self.organize_recording()
 
-    def organize_recording(self, *, saved_session_id=None):
+    def organize_recording(self, *, saved_session_id=None, publish=False):
         from .recording_report import recording_detail
         if not self.enabled or self.running or self.done.is_set(): return {'state':'skipped','reason':'off_or_running'}
         if self.recording:
@@ -1026,7 +1026,7 @@ class Controller:
             receipt=self.save_recording()
             if receipt.get('state')!='saved':return receipt
             saved_session_id=receipt['id']
-        if self.nightly_preview or self.nightly_publish:
+        if self.nightly_preview or self.nightly_publish or publish:
             return self._run_nightly()
         with self._recording_transition, self.lock:
             if self.recording or saved_session_id is not None and (self.recording_session.get('id')!=saved_session_id
@@ -2833,6 +2833,15 @@ class Controller:
             return {'state':'waiting','reason':'organization_already_requested'}
         try:
             self._organization_progress('waiting','記録の締め時点を確定し、手順と索引を照合しています。')
+            job_id=self.organization.get('id')
+            self._latest_nightly_progress=None
+
+            def checkpoint(receipt):
+                # No store, Tk, or controller locks here. The nightly
+                # transaction has its own lock order and may be on a worker.
+                from .organization import checkpoint_line
+                self._latest_nightly_progress=(job_id,checkpoint_line(receipt))
+
             arguments={'scheduled':scheduled,'cancel':cancel,'wall':lambda:datetime.now(timezone.utc)}
             hour=int(self.preferences.get('dream_hour',3))
             if self.nightly_preview:
@@ -2845,7 +2854,7 @@ class Controller:
                     voice_selector=self.selector,voice_device=lambda:self.model.get('device')
                     if self.model.get('status')=='ready' else None,
                     voice_offload=lambda:self.model.get('offload',{}),
-                    readers=readers,seconds=seconds,**arguments)
+                    readers=readers,seconds=seconds,on_progress=checkpoint,**arguments)
                 if report['state']=='complete' and report['publication']==list(self.knowledge.publication_head()):
                     document=self.knowledge.read_revision()
                     self.knowledge_status={**document['report'],'revision_id':document['revision_id']}
@@ -3033,7 +3042,7 @@ class Controller:
             return {'mode':self.mode,'status':self.status,'observing':self.enabled,'recording':self.recording,
                     'execution':dict(self.execution_status),'memory_proposal':self.recall.snapshot(),
                     'pending':dict(self.pending) if self.pending else None,'model':dict(self.model),
-                    'organization':dict(self.organization),'skill_learning':dict(self.skill_learning_status),
+                    'organization':self._organization_view(),'skill_learning':dict(self.skill_learning_status),
                     'execution_feedback':dict(self.execution_feedback_status),
                     'readiness':readiness(self.model,self.semantic_state,index_status),
                     'focus':self.focus,'target':self.target,'latest_frame_path':self.latest_frame_path,
@@ -3044,6 +3053,26 @@ class Controller:
                     'record_remote_input':self.observer.record_external_inputs,
                     'record_on_start':bool(self.preferences.get('record_on_start',False))}
         finally:self.lock.release()
+
+    def _organization_view(self):
+        state=dict(self.organization)
+        progress=getattr(self,'_latest_nightly_progress',None)
+        if progress and state.get('state')=='running' and progress[0]==state.get('id'):
+            state.update(progress[1])
+        return state
+
+    def home_snapshot(self):
+        """Recording and safety state without reading/indexing the full graph."""
+        cached=getattr(self,'_index_status_cache',None)
+        index=cached[2] if cached else {}
+        with self.lock:
+            keys=('id','state','detail','target_observations','pending','observation_ids',
+                  'execution_observations','pending_index_observations','pending_knowledge_observations')
+            session={k:self.recording_session[k] for k in keys if k in self.recording_session}
+            session['observation_ids']=tuple(session.get('observation_ids',()))
+            return {**self.ui_state(index),'recording_session':session,
+                    'recording_health':self.recording_health(),'knowledge':dict(self.knowledge_status),
+                    'stats':{'semantic':dict(index)},'scope':'home'}
 
     def display_snapshot(self):
         return self.snapshot(embeddings=False,cached_index=True)
@@ -3083,7 +3112,7 @@ class Controller:
             return {'mode':self.mode,'status':self.status,'observing':self.enabled,'recording':self.recording,
                     'rem':{'active':self.rem_active,'pointing':self.rem.pending_point,
                            'task':(self.rem.task or {}).get('label','')},
-                    'organization':dict(self.organization),
+                    'organization':self._organization_view(),
                     'recording_session':self._recording_view(),'approval_mode':self.approval_mode,
                     'recording_health':recording_health,
                     'record_remote_input':self.observer.record_external_inputs,

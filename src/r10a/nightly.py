@@ -192,7 +192,7 @@ class NightlyCoordinator:
         return {**document, 'revision_id': receipt['verification']['revision_id']}
 
     def run(self, *, versions, capture, build, verify, scheduled_hour, scheduled=False,
-            cancel=lambda: None, publish=False, capacity_profile=None, seconds=None):
+            cancel=lambda: None, publish=False, capacity_profile=None, seconds=None, on_progress=None):
         """Callbacks receive a budget with a bounded timeout for blocking requests.
 
         Capture returns detached input with its cutoff, build returns a candidate
@@ -208,7 +208,7 @@ class NightlyCoordinator:
             _owners.add(token)
         try:
             return self._run(versions, capture, build, verify, scheduled_hour, scheduled, cancel, publish, token,
-                             capacity_profile, max(1., float(seconds)) if seconds else NIGHT_SECONDS)
+                             capacity_profile, max(1., float(seconds)) if seconds else NIGHT_SECONDS, on_progress)
         except NightlyBusy:
             return {'state': 'waiting', 'reason': 'database_busy'}
         except sqlite3.OperationalError as error:
@@ -220,7 +220,7 @@ class NightlyCoordinator:
                 _owners.discard(token)
 
     def _run(self, versions, capture, build, verify, scheduled_hour, scheduled, cancel, publish, token, capacity_profile,
-             night=NIGHT_SECONDS):
+             night=NIGHT_SECONDS, on_progress=None):
         began = self.wall()
         start_tick = self.monotonic()
         local = began.astimezone(JST)
@@ -359,6 +359,15 @@ class NightlyCoordinator:
             else:
                 with self._write():
                     save()
+                if on_progress is not None and receipt['state']=='running':
+                    # A view of an actual checkpoint. The UI may observe it,
+                    # but never changes the receipt, budget, or database.
+                    try:
+                        on_progress({'phase':receipt['phase'],'progress':dict(receipt['progress']),
+                                     'capacity':{'workload':dict(budget.workload or {})}})
+                    except Exception:
+                        # Status presentation must not abort a publication.
+                        pass
 
         def note_progress():
             # Never inside a transaction a step has open: saving would commit or undo it.
