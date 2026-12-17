@@ -82,6 +82,9 @@ def test_rooms_keep_safety_controls_and_route_buttons_visible(width,height,scali
         app.pages['home'].canvas.yview_moveto(0)
         busy={'state':'running','stage':'build','id':'a','started_monotonic':time.monotonic(),
               'detail':'工程: 画面の文字の読み取り · 37/80枚','counter':(37,80)}
+        # Update the synthetic controller as well as the app's first view:
+        # Tk can poll the controller during the geometry flush.
+        controller.organization=busy
         app.snapshot={**app.snapshot,'organization':busy}
         app._render(app.snapshot)
         _flush(root)
