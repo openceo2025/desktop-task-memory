@@ -35,6 +35,14 @@ class GPUUnavailable(ModelUnavailable):
     busy or too small. Recording and the CPU-only embedder do not need one."""
 
 
+class SpeechModelAbsent(ModelUnavailable):
+    """Tonight has no model of its own on the GPU to classify the speech.
+
+    Not a failure: the night publishes everything else and leaves the groups
+    it would classify for a night with the GPU (the company's decision 2026-12-15).
+    A model that stops answering on the GPU stays a plain ``ModelUnavailable``."""
+
+
 GPU_TOTAL_MIB, GPU_FREE_MIB, GPU_BUSY_PERCENT = 11000, 6500, 40
 CPU_MODEL_MARGIN = int(1.5 * 2**30)   # KV cache, image encoder and the server around the weights
 

@@ -218,7 +218,12 @@ class RetrospectiveMemory:
         return values
 
     def run(self, selector=None, cancel=lambda:None, progress=lambda value:None, *,
-            utterances=None, clocks=None, on_link=None, grouped=None, cache_identity=None):
+            utterances=None, clocks=None, on_link=None, grouped=None, cache_identity=None,
+            defer_absent_model=False):
+        """``defer_absent_model``: when the selector says tonight has no model to
+        classify with (``SpeechModelAbsent``), leave that group unclassified
+        ("deferred", nothing cached) and go on with the others, instead of
+        stopping. A model that stops answering still stops the run."""
         report = {'state':'complete','groups':[], 'supported_links':0,'candidate_links':0,
                   'model_id':self.index.model_id,'dimension':self.index.dimension,
                   'replay_performed':False,'effectiveness_verified':False}
@@ -241,6 +246,9 @@ class RetrospectiveMemory:
                 self.index._db.execute('''CREATE TABLE IF NOT EXISTS nightly_narrative_cache
                     (id TEXT PRIMARY KEY, signature TEXT NOT NULL, packet TEXT NOT NULL, checksum TEXT NOT NULL)''')
             report.update(reused_groups=0,relinked_groups=0,reclassified_groups=0)
+        if defer_absent_model:
+            report['deferred_groups'] = 0
+        from .model import SpeechModelAbsent
 
         def read_cache(key, signature):
             if not cache:
@@ -312,9 +320,11 @@ class RetrospectiveMemory:
                         dependency.append((fid,frame['path'],refs,prior.get(fid,[])))
             signature = digest([VERSION,cache_identity,chunk,dependency]) if cache else None
 
-            def finish(saved_item, saved_links, *, reused=False):
+            def finish(saved_item, saved_links, *, reused=False, keep=True):
                 cancel()
-                if cache and not reused:
+                if not keep:
+                    pass        # deferred: a later run with the model does this group again
+                elif cache and not reused:
                     write_cache(match_key,signature,{'item':saved_item,'links':saved_links})
                 elif not cache:
                     self._save('narrative_groups',gid,saved_item,cancel)
@@ -358,7 +368,20 @@ class RetrospectiveMemory:
                 intent_signature = digest([VERSION,cache_identity,chunk,item['intent_context']]) if cache else None
                 selection = read_cache(intent_key,intent_signature)
                 if selection is None:
-                    result = classify_intent('分割された発話の用途: '+text, choices, context=context)
+                    try:
+                        result = classify_intent('分割された発話の用途: '+text, choices, context=context)
+                    except SpeechModelAbsent:
+                        if not defer_absent_model:
+                            raise
+                        # "声の説明まだ": the screens recorded while it was said are named, so the
+                        # procedures they belong to can say their speech is not classified yet.
+                        item['state'] = 'deferred'
+                        item['reason'] = 'speech_classification_deferred'
+                        item['pending_observation_ids'] = sorted({r['observation_id'] for fid in near
+                            for r in frames[fid]['references'] if r['observation_id'] and is_near(r)})
+                        report['deferred_groups'] += 1
+                        finish(item,links,keep=False)
+                        continue
                     cancel()
                     if result.source=='unavailable':
                         from .model import ModelUnavailable

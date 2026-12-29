@@ -16,7 +16,7 @@ from .consolidation import Consolidator, PROCESSOR_VERSION, procedure_identity
 from .embedding import EmbeddingUnavailable, LocalEmbedder, MODEL_ID
 from .evidence_retention import plan_evidence, project_nightly_evidence
 from .knowledge_schema import SourceSnapshot, canonical, clone, digest, validate_document
-from .model import LocalSelector, ModelUnavailable, discover_assets
+from .model import LocalSelector, ModelUnavailable, SpeechModelAbsent, discover_assets
 from .nightly import NIGHT_SECONDS, NightlyCoordinator, NightlyDeferred
 from .nightly_index import INDEX_FILE, INDEX_SCHEMA, prepare_index
 from .nightly_gc import collect, prepare_fence
@@ -788,8 +788,18 @@ def publish_verification_copy(knowledge, source, scheduled_hour=3, *, embedder=N
     def capture(budget):
         return _freeze(root,knowledge,source,budget)
 
+    def speech_model_here():
+        """Whether tonight has the model that classifies the speech."""
+        if not isinstance(selector,LocalSelector) or allow_cpu_speech:
+            return True
+        device = voice_device() if voice_device is not None else 'external'
+        return device=='gpu' or device=='external' and declared_device=='gpu'
+
     def build(frozen, base, budget):
         prepare_fence(root,budget)
+        # A pass that continues a receipt starts its own count of sections (see nightly_run.stage).
+        for key in ('source_sections_total','source_sections_done','source_sections_reused','source_sections_without_gpu'):
+            budget.progress.pop(key,None)
         budget.progress['collected_generations'] = collect(knowledge,base,budget)
         previous = knowledge.read_revision(base[0]) if base[0] else None
         cold_before = knowledge.read_cold_manifest(base[0]) if previous else None
@@ -806,11 +816,17 @@ def publish_verification_copy(knowledge, source, scheduled_hour=3, *, embedder=N
             images = {path:assets(path) for path in sorted(image_ids)}
             inputs = _signature(frozen,images,versions,budget)
             earlier = (cold_before or {}).get('inputs',{})
-            if inputs == earlier:
+            # Speech a night without the GPU left unclassified ("声の説明まだ") makes the
+            # first night with it rebuild, unchanged records or not (2026-12-15).
+            backlog = (cold_before or {}).get('speech_deferred') or {}
+            waiting = backlog.get('groups',0) if learn_explanations else 0
+            pending_ids = set(backlog.get('group_ids',[]))
+            budget.progress.update(explanation_groups_caught_up=0,explanation_groups_deferred=0)
+            if inputs == earlier and not (waiting and speech_model_here()):
                 budget.plan(reused_generation=True,graph_observations=0,changed_inputs=0)
                 budget.progress.update(explanation_groups_pending=0,explanation_reclassified_groups=0,
-                    explanation_relinked_groups=0,
-                    explanation_reused_groups=len(frozen.get('speech',[])) if learn_explanations else 0)
+                    explanation_relinked_groups=0,explanation_groups_deferred=waiting,
+                    explanation_reused_groups=len(frozen.get('speech',[]))-waiting if learn_explanations else 0)
                 return previous,cold_before,{'reused_generation':True,'image_reads':assets.reads,
                                              'asset_cache_hits':assets.reused,'ocr_calls':0,'rebuilt_procedures':0,
                                              'extracted_source_candidates':0,'extracted_sections':0}
@@ -836,6 +852,7 @@ def publish_verification_copy(knowledge, source, scheduled_hour=3, *, embedder=N
                                          ocr_namespace=digest(ocr_signature))) as passive:
                 links = frozen['links']
                 chunks = frozen.get('speech',[])
+                speech_deferred, unexplained = {'groups':0,'group_ids':[]}, set()
                 if learn_explanations and chunks:
                     # Counts of this pass, from its start: a pass that continues
                     # a receipt must not show the last pass's counts as its own.
@@ -858,10 +875,8 @@ def publish_verification_copy(knowledge, source, scheduled_hour=3, *, embedder=N
                     class TimedSelector:
                         def select(self, question, choices, *, context):
                             budget()
-                            device = voice_device() if voice_device is not None else 'external'
-                            if isinstance(selector,LocalSelector) and not allow_cpu_speech and not (
-                                    device=='gpu' or device=='external' and declared_device=='gpu'):
-                                raise ModelUnavailable('夜間の音声整理はGPUで動くローカルLLMを待っています。')
+                            if not speech_model_here():
+                                raise SpeechModelAbsent('夜間の音声整理はGPUで動くローカルLLMを待っています。')
                             with budget.measure('slm'):
                                 if isinstance(selector,LocalSelector):
                                     return selector.classify_intent(question,choices,context=context,budget=budget)
@@ -872,9 +887,17 @@ def publish_verification_copy(knowledge, source, scheduled_hour=3, *, embedder=N
                     try:
                         with closing(RetrospectiveMemory(None,root/'nightly-retrospective.sqlite3',
                                      BudgetBackend(embedder,budget,start,patience),passive)) as retrospective:
-                            retrospective.run(TimedSelector(),cancel=budget,progress=budget.report,
+                            # Without the GPU only the speech waits: what needs no model
+                            # (matched before, or no screen to match) is done, the rest is
+                            # left for a night with the GPU, and tonight still publishes.
+                            # Process the backlog first, even when an older recording was
+                            # transcribed today. Keep the frozen snapshot in capture order.
+                            ordered = (sorted(chunks,key=lambda c: retrospective.group_id(c) not in pending_ids)
+                                       if pending_ids else chunks)
+                            spoken = retrospective.run(TimedSelector(),cancel=budget,progress=budget.report,
                                 utterances=[u for chunk in chunks for u in chunk],clocks=frozen['speech_clocks'],
-                                on_link=links.append,grouped=chunks,cache_identity=speech_cache)
+                                on_link=links.append,grouped=ordered,cache_identity=speech_cache,
+                                defer_absent_model=True) or {}
                     except EmbeddingUnavailable as error:
                         raise NightlyDeferred('embedding_unavailable') from error
                     except ModelUnavailable as error:
@@ -882,7 +905,17 @@ def publish_verification_copy(knowledge, source, scheduled_hour=3, *, embedder=N
                             with closing(BusinessMemory(passive,':memory:')) as business:
                                 cached_source_tasks(business,snapshot,inputs,{},_image_references,budget,prepare_only=True)
                         raise NightlyDeferred('explanations_model_unavailable') from error
+                    deferred = [group for group in spoken.get('groups',[]) if group.get('state')=='deferred']
+                    speech_deferred = {'groups':len(deferred),'group_ids':sorted(g['id'] for g in deferred)}
+                    unexplained = {oid for group in deferred for oid in group.get('pending_observation_ids',[])}
                     budget.progress['explanation_groups_pending'] = 0
+                    budget.progress['explanation_groups_deferred'] = len(deferred)
+                    # Left by an earlier night without the GPU, classified tonight.
+                    completed = {g['id'] for g in spoken.get('groups',[]) if g.get('state')!='deferred'}
+                    budget.progress['explanation_groups_caught_up'] = len(pending_ids & completed)
+                    if pending_ids:
+                        rank = {retrospective.group_id(c):i for i,c in enumerate(chunks)}
+                        links.sort(key=lambda link:rank.get(link.get('group_id'),len(rank)))
                     # Say so now: the steps after it can take a while without a count of their own,
                     # and until the next save the screen would show the last explanation as still under way.
                     budget.note(0)
@@ -903,6 +936,12 @@ def publish_verification_copy(knowledge, source, scheduled_hour=3, *, embedder=N
                     fields = extract_physical_fields(passive,records,budget)
                 _retain_old_tasks(tasks,local_references(root,old),local_references(root,previous),
                                   snapshot,affected,bool(earlier),supersede=bool(derivation_changes))
+                # "声の説明まだ": a job recorded while someone spoke, whose speech waits for the GPU.
+                # Set anew each night, so a job kept from an earlier one does not keep an old mark.
+                for task in tasks.values():
+                    task.pop('speech_explanation_pending',None)
+                    if unexplained.intersection(task.get('source_observation_ids',[])):
+                        task['speech_explanation_pending'] = True
                 consolidator = Consolidator(snapshot,knowledge,grounder=grounder,skill_learner=learner,
                                             physical_fields=fields,asset_hash=assets,max_holdout_groundings=None,
                                             holdout_progress=budget.report)
@@ -919,6 +958,7 @@ def publish_verification_copy(knowledge, source, scheduled_hour=3, *, embedder=N
                 plan = plan_evidence(full,records,learning,checkpoints,cutoff,extra_pins=pins,cancel=budget)
                 active,cold = project_nightly_evidence(plan,learning.execution_reviews(),cancel=budget,auxiliary_cutoff=cutoff)
             cold['inputs'] = inputs
+            cold['speech_deferred'] = speech_deferred
             cold['coverage'] = _coverage(snapshot,active,cold)
             review_concepts = {c['id']:c for doc in (previous or {},active) for c in doc.get('abstractions',[])}
             review_changes,cold['review_signatures'] = _review_changes(
@@ -944,7 +984,8 @@ def publish_verification_copy(knowledge, source, scheduled_hour=3, *, embedder=N
                                    'active_nodes':len({row['source_node_id'] for row in active['occurrences']}),
                                    'dormant_auxiliary':len(cold.get('auxiliary_observation_ids',[])),
                                    'active_procedures':len(active['procedures']),'archived_routes':len(cold['archived_routes'])}
-            active['settings']['nightly_projection'].update(index_schema=INDEX_SCHEMA,cold_manifest_hash=digest(cold))
+            active['settings']['nightly_projection'].update(index_schema=INDEX_SCHEMA,cold_manifest_hash=digest(cold),
+                                                            speech_explanations_pending=speech_deferred['groups'])
             return active,cold,{'reused_generation':False,'image_reads':assets.reads,
                                 'asset_cache_hits':assets.reused,'ocr_calls':backend.read_calls,
                                 'rebuilt_procedures':len(full['procedures']),**section_metrics,**dirty}

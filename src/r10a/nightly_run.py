@@ -49,6 +49,8 @@ _WHY = {'time_budget': '1回分の時間を使い切りました。',
         'screen_reading_timed_out': '画面の文字の読み取りが遅れました。',
         'explanations_model_unavailable': 'ローカルLLMの応答が途切れました。'}
 _SHORT_WAIT = {'database_busy', 'screen_reading_timed_out', 'embedding_unavailable', 'explanations_model_unavailable'}
+# How every end that is not a finish begins.
+NOT_FINISHED = 'まだ完了していません。'
 
 
 def _reached(report):
@@ -270,6 +272,11 @@ def stage(receipt):
         return '記録と画像の照合', None, None, '', None
     if read + progress.get('screens_unreadable', 0) < total:
         return '画面の文字の読み取り', read, total, '枚', read
+    sections, made = progress.get('source_sections_total'), progress.get('source_sections_done', 0)
+    if sections and made < sections:
+        # Before the speech is classified (no GPU), or after it: either way not the speech (2026-12-12).
+        words = '手順の材料作り' + ('（グラボが要らない準備）' if progress.get('source_sections_without_gpu') else '')
+        return words, made, sections, '区間', made - progress.get('source_sections_reused', 0)
     groups, pending = workload.get('explanation_groups') or 0, progress.get('explanation_groups_pending')
     if groups and pending:
         done = groups - pending
@@ -325,13 +332,14 @@ class NightlyRun:
             self.out('ローカルLLMをグラボで起動しました。')
         elif model.get('status') == 'ready' and model.get('device') == 'external':
             self.out(f'すでに起動しているローカルLLM（{model.get("url", "")}）を使います。'
-                     '声の書き起こしはできますが、声の分類はR10が自分でグラボに起動したLLMで行うため、保留になります。')
+                     '声の書き起こしはできますが、声の分類はR10が自分でグラボに起動したLLMで行うため、'
+                     '次にグラボがある夜に回します。声以外は最後まで整理して公開します。')
         else:
             reason = model.get('detail') or '理由不明'
             self.out(f'グラボのローカルLLMを起動できませんでした: {reason}')
-            self.out('  このまま、グラボが要らない準備（画面の文字の読み取りなど）を進めます。')
-            self.out('  ただし、録った声の説明がある場合、最後の公開にはグラボが必要です。準備が終わった所で止まります。')
-            self.out('  途中でグラボをつないだ場合は、準備が終わった所で自動的に使います。')
+            self.out('  このまま、グラボが要らない整理（画面の文字の読み取り・手順・入力欄など）を進め、公開まで行います。')
+            self.out('  録った声の分類だけは、次にグラボがある夜に回します。故障ではありません。')
+            self.out('  途中でグラボをつないだ場合は、声の分類の所で自動的に使います。')
             self.out('  グラボが認識されているかは、PowerShellで nvidia-smi と打つと確認できます（グラボの名前が出れば認識されています）。')
 
     def _model_again(self):
@@ -438,12 +446,13 @@ class NightlyRun:
                 return report
             why = _WHY.get(key[1], '')
             if key == ('interrupted', 'explanations_model_unavailable'):
-                # Without the GPU this is where tonight ends. With it, the model
-                # may only have stopped answering for a moment.
+                # The model on the GPU stopped answering. It may only have stopped for
+                # a moment; if it is gone, the next pass leaves the speech for a night
+                # with the GPU and publishes the rest (2026-12-15).
                 there = self._on_gpu()
                 if not self._model_again():
-                    return report
-                if not there:
+                    why = 'グラボのローカルLLMが使えなくなりました。声の分類は次にグラボがある夜に回し、'
+                elif not there:
                     why = ''        # it did not stop answering: it was not there, and now is
             elif key not in _AGAIN:
                 return report
@@ -482,6 +491,18 @@ class NightlyRun:
                 self.out(f'  画面の文字がパスワードや番号・コードらしく、文字としては残さなかった手順が{unsearchable + by_screen}件あります。'
                          + (f'うち{by_screen}件は、結果の画面のほかの文字で探せます。' if by_screen else '')
                          + (f'{unsearchable}件は検索では見つかりませんが、記録した時間帯からはたどれます。' if unsearchable else ''))
+            caught_up = progress.get('explanation_groups_caught_up') or 0
+            if caught_up:
+                self.out(f'  前の夜に回した声の分類{caught_up}件を足して、公開中の版を更新しました。')
+            deferred = progress.get('explanation_groups_deferred') or 0
+            if deferred:
+                model = getattr(self.controller, 'model', None) or {}
+                without = ('R10がグラボで起動したローカルLLMが無いので'
+                           if model.get('status') == 'ready' and model.get('device') == 'external' else 'グラボが無いので')
+                self.out(f'  {without}、声の分類は次にグラボがある夜に回しました（残り{deferred}件）。'
+                         '故障ではありません。声以外の手順は、いまの版からCodexで使えます。')
+                if model.get('status') == 'ready' and model.get('device') == 'external':
+                    self.out('  別に起動しているLLMが残っています。PCを再起動してから実行すると、R10が自分でグラボに起動します。')
             if speech.get('left'):
                 self.out(f'  書き起こし前の声が{speech["left"]}件残っています。次回の整理で使います。')
             return 0
@@ -495,11 +516,11 @@ class NightlyRun:
             speech_model = ('声の分類の途中で、グラボのローカルLLMが応答しなくなりました。'
                             '同じコマンドをもう一度実行すると、続きから進みます。')
         else:
-            speech_model = ('ここから先（声の説明の分類と公開）には、グラボで動くローカルLLMが必要です。'
-                            'グラボをつないで、同じコマンドをもう一度実行してください。')
+            speech_model = ('声の分類の途中で、グラボのローカルLLMが使えなくなりました。'
+                            '同じコマンドをもう一度実行すると、声の分類を次にグラボがある夜に回して、公開まで進みます。')
         messages = {
             ('interrupted', 'explanations_model_unavailable'):
-                'グラボが要らない準備は終わりました。' + read + speech_model + '準備した分は保存してあり、次回はその続きから進みます。',
+                '声の分類の所で止まりました。' + read + speech_model + '整理した分は保存してあり、次回はその続きから進みます。',
             ('interrupted', 'embedding_unavailable'):
                 '768次元の索引を作るモデルが応答しませんでした。ここまでの成果は残っています。'
                 '同じコマンドをもう一度実行し、続く場合は run.py --doctor で状態を確認してください。',
@@ -514,7 +535,8 @@ class NightlyRun:
                 f'整理は時間内に終わりませんでした（{self.passes}回、全体で{_duration(seconds)}）。' + read +
                 'ここまでの成果は残っています。同じコマンドをもう一度実行すると続きから進みます。',
         }
-        self.out(messages.get((state, reason), f'整理は完了していません（状態: {state} / {reason}）。'
+        # The conclusion first: the line after the steps it went through read like a finish (2026-12-12).
+        self.out(NOT_FINISHED + messages.get((state, reason), f'（状態: {state} / {reason}）'
                  '同じコマンドをもう一度実行できます。続く場合は run.py --doctor で状態を確認してください。'))
         return 1
 
@@ -553,11 +575,11 @@ class NightlyRun:
                 report = self._passes()
                 return self._explain(report, self.speech, time.monotonic() - began)
             except KeyboardInterrupt:
-                self.out('途中で止めました。次回は保存済みの工程から続けます。')
+                self.out(NOT_FINISHED + '途中で止めました。次回は保存済みの工程から続けます。')
                 return 1
             except Exception as exc:
                 traceback.print_exc()
-                self.out(f'整理中にエラーが起きました: {type(exc).__name__}: {exc}')
+                self.out(f'{NOT_FINISHED}整理中にエラーが起きました: {type(exc).__name__}: {exc}')
                 self.out('ここまでの成果は残っています。同じコマンドをもう一度実行できます。'
                          '続く場合は、この画面と run.py --doctor の結果を確認してください。')
                 return 1

@@ -298,3 +298,51 @@ def test_idle_learning_is_automatic_but_resume_revokes_it(tmp_path,resume):
     assert not c.explanation_learning_due()
     assert len(c.store.list_events(kind='explanation_consolidation'))==1
     c.close();c.semantic.close();c.store.close()
+
+
+def test_a_night_without_the_model_defers_only_the_groups_it_must_classify(memory):
+    """2026-12-15: without the GPU, the groups a model must classify are left ("deferred",
+    nothing cached) and the rest is done; a later run with the model classifies only those."""
+    from r10a.model import ModelUnavailable, SpeechModelAbsent
+
+    _, target = memory.observe(10,'red')
+    near = []
+    for at in range(100,500,20):
+        near.append(memory.observe(at,'red')[1].id)
+        memory.utterance('Alphaの使用量',at,at+1)
+
+    class Classifier(Selector):
+        calls = 0
+        absent_from = 6
+
+        def select(self,*args,**kwargs):
+            self.calls += 1
+            if self.calls >= self.absent_from:
+                raise SpeechModelAbsent('no GPU tonight')
+            return Selection('narration',{'narration':1.},'fixture',False)
+
+    selector = Classifier()
+    with pytest.raises(SpeechModelAbsent):               # without being asked to, it still stops
+        memory.recall.run(selector,cache_identity='fixture-v1')
+    selector.calls = 0
+    links = []
+    tonight = memory.recall.run(selector,cache_identity='fixture-v1',on_link=links.append,defer_absent_model=True)
+    deferred = [group for group in tonight['groups'] if group['state']=='deferred']
+    # 5 classified before it stopped, 5 more tonight before the model is gone, 10 left.
+    assert tonight['deferred_groups']==len(deferred)==10 and tonight['reused_groups']==5
+    assert all(group['reason']=='speech_classification_deferred' for group in deferred)
+    # The screens recorded while it was said, for the jobs that wait for their explanation.
+    assert {oid for group in deferred for oid in group['pending_observation_ids']} <= set(near)
+    assert all(group['pending_observation_ids'] for group in deferred)
+    assert links and all(link['group_id'] not in {g['id'] for g in deferred} for link in links)
+
+    class Stopped(Classifier):
+        def select(self,*args,**kwargs):
+            raise ModelUnavailable('stopped answering')
+    with pytest.raises(ModelUnavailable,match='stopped answering'):    # a model that stops still stops it
+        memory.recall.run(Stopped(),cache_identity='fixture-v1',defer_absent_model=True)
+
+    selector.absent_from, selector.calls = 10**6, 0
+    later = memory.recall.run(selector,cache_identity='fixture-v1',defer_absent_model=True)
+    assert later['deferred_groups']==0 and selector.calls==10
+    assert later['reused_groups']==10 and later['reclassified_groups']==10

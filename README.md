@@ -28,6 +28,8 @@ To record real work, start the application with `& $py run.py` or `Start-Desktop
 
 Saved actions can be looked up right away. Turning the whole history into procedures and the 768-dimensional index is a separate, longer step: choose **全履歴から手順を整理** (Organize procedures from the whole history), or close the application and run `& $py run.py --nightly-now`, for example before leaving the PC overnight. Ctrl+C stops it, and the next run continues from what was finished. Text that looks like a password, a code or a token is never indexed; a procedure with no other words stays reachable by its time and ID, not by search.
 
+Classifying recorded speech needs the local model on the GPU. Without it, the organization still finishes and publishes everything else (procedures, input fields, result images and the index); the procedures whose speech is not yet classified are marked 声の説明まだ (speech not explained yet), and a later run with the GPU model adds it. After a run has finished, `& $py tools/nightly_acceptance.py --data .\data` checks that the published version can be taken out through the MCP the way an agent would ask for it: an older and a newer task with their full route, input fields and final image, plus a request no recording answers. The expectations come from the original recording, read only. `report.json` holds counts only; `cases.json` holds recorded words and stays on the PC.
+
 ## Local models and MCP
 
 - Run `python tools/setup_embedding.py` to install the pinned CPU runtime and EmbeddingGemma 2 assets. The installer checks SHA-256 hashes. The 768-dimensional index supports semantic search over recorded evidence and derived task descriptions.

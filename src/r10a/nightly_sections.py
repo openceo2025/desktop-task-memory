@@ -72,9 +72,16 @@ def cached_source_tasks(business, snapshot, signature, purposes, asset_reference
     fields = []
     retained = []
     metrics = {'reused_sections':0,'extracted_sections':0,'reused_source_candidates':0,'extracted_source_candidates':0}
-    for start,section in recording_sections(passive,direct,cancel):
-        if not any(node.primitive.value in TASK_INPUTS for node,_ in section):
-            continue
+    work = [(start,section) for start,section in recording_sections(passive,direct,cancel)
+            if any(node.primitive.value in TASK_INPUTS for node,_ in section)]
+    # The person waiting sees this step and how far it is, not the step before it
+    # (8-10 minutes shown as the speech at the company, 2026-12-12).
+    report = getattr(cancel,'report',None) or (lambda values=None,**more:None)
+    note = getattr(cancel,'note',None) or (lambda every=20.:None)
+    report(source_sections_total=len(work),source_sections_done=0,source_sections_reused=0,
+           source_sections_without_gpu=bool(prepare_only))
+    note(0)
+    for number,(start,section) in enumerate(work,1):
         identity = section_key(start,section)
         retained.append(identity)
         payload = passive.db.execute('SELECT payload,content_hash FROM nightly_source_sections WHERE key=?',
@@ -100,6 +107,8 @@ def cached_source_tasks(business, snapshot, signature, purposes, asset_reference
             metrics['extracted_source_candidates'] += len(selected)
         tasks.extend(selected)
         fields.extend(local_fields)
+        report(source_sections_done=number,source_sections_reused=metrics['reused_sections'])
+    note(0)
     if prepare_only:
         return
     cancel()

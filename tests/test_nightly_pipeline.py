@@ -513,7 +513,8 @@ def test_identical_daily_jobs_use_the_date_witness_when_semantic_scores_tie(tmp_
         assert result['top1_correct']==result['ordered_routes']==result['evidence_matches']==2
 
 
-def test_saved_form_entry_publishes_one_route_with_both_field_witnesses(tmp_path):
+@pytest.mark.parametrize('pending_speech',[False,True])
+def test_saved_form_entry_publishes_one_route_with_both_field_witnesses(tmp_path,pending_speech):
     from tools.audit_nightly import SyntheticScreens, add_timesheet, measure_mcp
 
     directory = tmp_path/'drawings'
@@ -522,10 +523,19 @@ def test_saved_form_entry_publishes_one_route_with_both_field_witnesses(tmp_path
     embedder = Embedder()
     with Store(tmp_path/'memory.sqlite3') as store, closing(KnowledgeStore(tmp_path/'knowledge.sqlite3')) as knowledge:
         witness = add_timesheet(store,screens,'Larch',now()-timedelta(days=5),('08:07','17:13'),10)
-        report = publish_verification_copy(knowledge,store.path,embedder=embedder,ocr=screens)
+        if pending_speech:
+            voice = dict(id='form',clock_id='synthetic',source='voice',timing_source='audio_capture',
+                         created_at=now().isoformat(),started_at=30.,speech_ended_at=34.,
+                         text='Enter the shift times',intent={'kind':'narration'})
+            with store.transaction():
+                store._conn.execute('CREATE TABLE IF NOT EXISTS utterances(id TEXT PRIMARY KEY, created_at TEXT, data TEXT)')
+                store._conn.execute('INSERT INTO utterances(id,created_at,data) VALUES(?,?,?)',
+                                    (voice['id'],voice['created_at'],canonical(voice)))
+        report = publish_verification_copy(knowledge,store.path,embedder=embedder,ocr=screens,voice_device=lambda:None)
         assert report['state']=='complete',report
         # Each keystroke frame shows new text; only the saved result is a job.
         procedures = knowledge.read_revision()['procedures']
+        assert bool(procedures[0]['task'].get('speech_explanation_pending')) is pending_speech
         assert [entry['source_observation_ids'] for p in procedures for entry in p['entries']]==[witness['expected_steps']]
         case = {'query':"Enter Larch's start and end time",'expected':procedures[0]['id'],**witness}
         result = measure_mcp(tmp_path,embedder,[case],expected_revision=report['publication'][0])
@@ -925,3 +935,199 @@ def test_the_screen_moves_on_as_soon_as_the_last_explanation_is_matched(jobs,mon
     assert report['progress']['screens_total']>0                  # read ahead, as R10 does with Windows OCR
     assert shown and shown[0][0]=='手順の組み立て',shown
 
+
+
+def test_a_night_waiting_for_the_gpu_names_what_it_prepares_meanwhile(jobs,monkeypatch):
+    """Company night of 2026-12-12: without the GPU the screen said "声の説明と画面の照合 101/107件"
+    for 8-10 minutes while the night prepared the procedures' material (prepare_only)."""
+    from r10a.business import BusinessMemory
+    from r10a.model import ModelUnavailable
+    from r10a.nightly_run import _latest_receipt, stage
+    from r10a.retrospective import RetrospectiveMemory
+
+    source = Path(jobs.store.path)
+    timestamp = now()
+    with jobs.store.transaction():
+        jobs.store._conn.execute('CREATE TABLE IF NOT EXISTS utterances(id TEXT PRIMARY KEY, created_at TEXT, data TEXT)')
+        for number in range(3):
+            utterance = {'id':f'voice-{number}','source':'voice','timing_source':'audio_capture','clock_id':'mic',
+                         'created_at':(timestamp+timedelta(minutes=10*number)).isoformat(),'started_at':2.+number,
+                         'speech_ended_at':3.+number,'text':f'Explanation {number}','intent':{'kind':'narration'}}
+            jobs.store._conn.execute('INSERT INTO utterances(id,created_at,data) VALUES(?,?,?)',
+                                     (utterance['id'],utterance['created_at'],canonical(utterance)))
+
+    def no_gpu_after_one(self, selector, *, progress, grouped, **kwargs):
+        progress({'explanation_groups_pending':len(grouped)})       # the first one already needs the GPU
+        raise ModelUnavailable('fixture: the GPU is not there')
+
+    shown = []
+    candidates = BusinessMemory.source_candidates
+
+    def looked(self, *args, **kwargs):
+        shown.append(stage(_latest_receipt(source.parent/'knowledge.sqlite3')))
+        return candidates(self, *args, **kwargs)
+
+    monkeypatch.setattr(RetrospectiveMemory,'run',no_gpu_after_one)
+    monkeypatch.setattr(BusinessMemory,'source_candidates',looked)
+    with closing(KnowledgeStore(source.parent/'knowledge.sqlite3')) as knowledge:
+        report = publish_verification_copy(knowledge,source,embedder=Embedder(),ocr=Team(jobs.passive.ocr),
+                                           wall=lambda:timestamp.replace(hour=12),voice_device=lambda:None,readers=2)
+    assert (report['state'],report['reason'])==('interrupted','explanations_model_unavailable'),report
+    assert report['progress']['explanation_groups_pending']>0          # the speech still waits
+    assert shown and all(words=='手順の材料作り（グラボが要らない準備）' and unit=='区間' and 0<=done<total
+                         for words,done,total,unit,_ in shown),shown
+    progress = report['progress']
+    assert progress['source_sections_done']==progress['source_sections_total']==shown[0][2]
+    assert progress['source_sections_without_gpu'] is True
+    # The next pass continues this receipt and counts its own sections: a count left by
+    # this one (say, stopped half-way) is not shown as its own while the speech is matched.
+    left = []
+
+    def matched(self, selector, *, progress, grouped, **kwargs):
+        left.extend(key for key in progress.__self__.progress if key.startswith('source_sections'))
+        return {'groups':[]}
+
+    with closing(KnowledgeStore(source.parent/'knowledge.sqlite3')) as knowledge:
+        monkeypatch.setattr(RetrospectiveMemory,'run',matched)
+        monkeypatch.setattr(BusinessMemory,'source_candidates',candidates)
+        again = publish_verification_copy(knowledge,source,embedder=Embedder(),ocr=Team(jobs.passive.ocr),
+                                          wall=lambda:timestamp.replace(hour=12),voice_device=lambda:'gpu',readers=2)
+    assert again['state']=='complete' and again['id']==report['id'],again
+    assert left==[] and again['progress']['source_sections_without_gpu'] is False
+
+
+def test_a_night_without_the_gpu_publishes_all_but_the_speech_and_a_night_with_it_adds_it(jobs,monkeypatch):
+    """The company's decision 2026-12-15: a night without the GPU publishes everything but the
+    classification of the speech, marked "声の説明まだ"; the next night with the GPU classifies
+    what was left and updates the publication, without doing the rest twice or losing a job."""
+    from r10a.model import LocalSelector, Selection, SpeechModelAbsent
+    from r10a.retrospective import RetrospectiveMemory
+
+    source = Path(jobs.store.path)
+    timestamp = now()
+    with jobs.store.transaction():
+        jobs.store._conn.execute('CREATE TABLE IF NOT EXISTS utterances(id TEXT PRIMARY KEY, created_at TEXT, data TEXT)')
+        utterance = {'id':'voice-1','source':'voice','timing_source':'audio_capture','clock_id':'mic',
+                     'created_at':timestamp.isoformat(),'started_at':2.,'speech_ended_at':4.,
+                     'text':'This was the final confirmation','intent':{'kind':'narration'}}
+        jobs.store._conn.execute('INSERT INTO utterances(id,created_at,data) VALUES(?,?,?)',
+                                 (utterance['id'],utterance['created_at'],canonical(utterance)))
+    asked = []
+
+    def classify(self, question, choices, *, context, budget=None):
+        asked.append(question)
+        return Selection('narration',{'narration':1.},'fixture',False)
+
+    def speech(self, selector, *, on_link, grouped, defer_absent_model=False, **kwargs):
+        """The real run's contract: a group the model is absent for is deferred, the rest goes on."""
+        speech.calls += 1
+        seen = [o.id for _,o in self.passive.observations()]
+        report = {'groups':[]}
+        for chunk in grouped:
+            try:
+                selector.select('分割された発話の用途: '+chunk[0]['text'],[],context='')   # through the night's gate
+            except SpeechModelAbsent:
+                assert defer_absent_model
+                report['groups'].append({'id':chunk[0]['id'],'state':'deferred','pending_observation_ids':seen})
+                continue
+            on_link({'state':'supported','text':chunk[0]['text'],
+                     'references':[{'observation_id':oid,'phase':'after'} for oid in seen]})
+            report['groups'].append({'id':chunk[0]['id'],'state':'linked'})
+        return report
+    speech.calls = 0
+
+    monkeypatch.setattr(RetrospectiveMemory,'run',speech)
+    monkeypatch.setattr(LocalSelector,'classify_intent',classify)
+
+    def night(device):
+        with closing(KnowledgeStore(source.parent/'knowledge.sqlite3')) as knowledge:
+            report = publish_verification_copy(knowledge,source,embedder=Embedder(),ocr=jobs.passive.ocr,
+                                               wall=lambda:timestamp.replace(hour=12),voice_device=lambda:device)
+            return report, knowledge.read_revision()
+
+    # A night without the GPU: published, the speech left for later and said so.
+    first, document = night(None)
+    assert first['state']=='complete' and first['changed'] is True,first
+    assert first['progress']['explanation_groups_deferred']==1 and not asked
+    assert document['settings']['nightly_projection']['speech_explanations_pending']==1
+    procedures = {p['id'] for p in document['procedures']}
+    assert procedures and all(p['task'].get('speech_explanation_pending') for p in document['procedures'])
+    assert not any(p['task']['purposes'] for p in document['procedures'])
+    reader = KnowledgeReader(source.parent,Embedder())
+    status = reader.status()['nightly_publication']
+    assert status['speech_explanations_pending']==1 and status['speech_note'].startswith('声の説明まだ')
+    shown = reader.procedure(sorted(procedures)[0])
+    assert shown['speech_explanation_pending'] and shown['uncertainties'][-1].startswith('声の説明まだ')
+
+    # Another night without the GPU: nothing new to do, the publication stays as it is.
+    second, same = night(None)
+    assert second['state']=='complete' and second['changed'] is False and speech.calls==1
+    assert second['progress']['explanation_groups_deferred']==1
+    assert same['revision_id']==document['revision_id']
+
+    # A night with the GPU: the speech left is classified and the publication updated.
+    third, updated = night('gpu')
+    assert third['state']=='complete' and third['changed'] is True and speech.calls==2 and len(asked)==1
+    assert third['progress']['explanation_groups_caught_up']==1
+    assert third['progress']['explanation_groups_deferred']==0
+    assert third['build_metrics']['extracted_sections']>0      # only what the speech changes is made again
+    assert updated['revision_id']!=document['revision_id']
+    assert {p['id'] for p in updated['procedures']}==procedures   # the same jobs, none twice, none lost
+    assert all(p['task']['purposes'] and not p['task'].get('speech_explanation_pending') for p in updated['procedures'])
+    assert updated['settings']['nightly_projection']['speech_explanations_pending']==0
+    reader = KnowledgeReader(source.parent,Embedder())
+    assert 'speech_explanations_pending' not in reader.status()['nightly_publication']
+    assert not reader.procedure(sorted(procedures)[0])['speech_explanation_pending']
+
+    # And the night after it has nothing left to add.
+    fourth, kept = night('gpu')
+    assert fourth['state']=='complete' and fourth['changed'] is False and speech.calls==2 and len(asked)==1
+    assert kept['revision_id']==updated['revision_id']
+
+
+def test_speech_backlog_precedes_late_transcript_and_survives_failed_update(jobs,monkeypatch):
+    """Use the real grouping, matching, classification cache and publication on synthetic screens."""
+    from r10a.model import LocalSelector, ModelUnavailable, Selection
+
+    source = Path(jobs.store.path)
+    timestamp = now()
+    def record(text, clock, start, created):
+        utterance = dict(id='voice-'+clock,source='voice',timing_source='audio_capture',
+                         clock_id=clock,created_at=created.isoformat(),started_at=start,
+                         speech_ended_at=start+1,text=text,intent={'kind':'narration'})
+        with jobs.store.transaction():
+            jobs.store._conn.execute('INSERT INTO utterances(id,created_at,data) VALUES(?,?,?)',
+                                     (utterance['id'],utterance['created_at'],canonical(utterance)))
+
+    def night(device):
+        with closing(KnowledgeStore(source.parent/'knowledge.sqlite3')) as knowledge:
+            report = publish_verification_copy(knowledge,source,embedder=Embedder(),ocr=jobs.passive.ocr,
+                                               wall=lambda:timestamp.replace(hour=12),voice_device=lambda:device)
+            return report, knowledge.read_revision()
+
+    calls = []
+    def classify(self, question, choices, *, context, budget=None):
+        calls.append(question.split()[-1])
+        if len(calls)==2:
+            raise ModelUnavailable('fixture timeout')
+        return Selection('narration',{'narration':1.},'fixture',False)
+    monkeypatch.setattr(LocalSelector,'classify_intent',classify)
+    with jobs.store.transaction():
+        jobs.store._conn.execute('CREATE TABLE IF NOT EXISTS utterances(id TEXT PRIMARY KEY, created_at TEXT, data TEXT)')
+    record('Open Alpha','0',9.,timestamp)
+    first, published = night(None)
+    assert first['state']=='complete' and first['progress']['explanation_groups_deferred']==1
+    assert sum(bool(p['task'].get('speech_explanation_pending')) for p in published['procedures'])==1
+    record('Open Beta','1',109.,timestamp-timedelta(minutes=1))
+    failed, previous = night('gpu')
+    assert calls==['Alpha','Beta']
+    assert (failed['state'],failed['reason'])==('interrupted','explanations_model_unavailable')
+    assert previous==published
+    updated, current = night('gpu')
+    assert updated['state']=='complete' and updated['progress']['explanation_groups_caught_up']==1
+    assert current['revision_id']!=published['revision_id']
+    assert current['settings']['nightly_projection']['speech_explanations_pending']==0
+    assert sorted(p['id'] for p in current['procedures'])==sorted(p['id'] for p in published['procedures'])
+    assert not any(p['task'].get('speech_explanation_pending') for p in current['procedures'])
+    assert night('gpu')[0]['changed'] is False
+    assert calls==['Alpha','Beta','Beta']
